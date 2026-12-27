@@ -6,6 +6,7 @@ import {
   openOrGuideReload,
   type EditorEnvironmentStatus,
 } from "./editor/vocaloid6.js";
+import { cleanStaleLocks, inspectLocks } from "./guard/lock.js";
 import { BridgeRuntime, runToolSafely, stringifyPayload } from "./runtime.js";
 import {
   dispatchBridgeCall,
@@ -407,6 +408,7 @@ interface ParsedFlags {
   json: boolean;
   strict: boolean;
   noJaHints: boolean;
+  cleanLocks: boolean;
   minPitch?: string;
   maxPitch?: string;
   minNoteMs?: number;
@@ -419,6 +421,7 @@ function parseCliArgs(args: string[]): ParsedFlags {
   let json = false;
   let strict = false;
   let noJaHints = false;
+  let cleanLocks = false;
   let minPitch: string | undefined;
   let maxPitch: string | undefined;
   let minNoteMs: number | undefined;
@@ -431,6 +434,8 @@ function parseCliArgs(args: string[]): ParsedFlags {
       strict = true;
     } else if (tok === "--no-ja-hints") {
       noJaHints = true;
+    } else if (tok === "--clean-locks") {
+      cleanLocks = true;
     } else if (tok === "--min-pitch" && args[i + 1] !== undefined) {
       minPitch = args[++i]!;
     } else if (tok.startsWith("--min-pitch=")) {
@@ -454,7 +459,7 @@ function parseCliArgs(args: string[]): ParsedFlags {
     }
   }
 
-  const parsed: ParsedFlags = { positionals, json, strict, noJaHints, configPaths };
+  const parsed: ParsedFlags = { positionals, json, strict, noJaHints, cleanLocks, configPaths };
   if (minPitch !== undefined) parsed.minPitch = minPitch;
   if (maxPitch !== undefined) parsed.maxPitch = maxPitch;
   if (minNoteMs !== undefined) parsed.minNoteMs = minNoteMs;
@@ -465,16 +470,18 @@ function formatHelpText(): string {
   return [
     `vocaloid6-agent-bridge CLI (v${CLI_VERSION})`,
     "",
-    "Usage:",
+    "MCP Server (default when no subcommand is given):",
     "  vocaloid6-agent-bridge                          Start MCP stdio server (default, 6 tools)",
     "  vocaloid6-agent-bridge --lite                   Start MCP stdio server in lite profile (single `v6` tool)",
-    "  vocaloid6-agent-bridge doctor [--json] [--config <path>]",
-    "  vocaloid6-agent-bridge --doctor [--json]        Environment & MCP host registration check",
+    "",
+    "Shortcuts (for humans; add --json for structured output):",
+    "  vocaloid6-agent-bridge doctor [--json] [--clean-locks] [--config <path>]",
+    "  vocaloid6-agent-bridge --doctor [--json]        Environment, lock & MCP host registration check",
     "  vocaloid6-agent-bridge preflight <file.vpr> [--min-pitch F3] [--max-pitch A5] [--no-ja-hints] [--strict] [--json]",
     "  vocaloid6-agent-bridge inspect <file.vpr|score> Inspect .vpr overview or MIDI/MusicXML/VSQX/.svp score [--json]",
     "  vocaloid6-agent-bridge open <file.vpr> [--json] Open in VOCALOID6 or print window-aware Revert/Open guidance",
     "",
-    "Agent CLI (same guards as MCP; JSON output; write contexts persist across processes):",
+    "Agent CLI (six-verb JSON interface; same guards as MCP; write contexts persist across processes):",
     "  vocaloid6-agent-bridge status",
     "  vocaloid6-agent-bridge describe [--list | action [--brief]]",
     "  vocaloid6-agent-bridge query <action>   [--project p.vpr] [--write] [--fields a,b] [args]",
@@ -513,6 +520,14 @@ async function runDoctorCommand(
     inspectMcpHostRegistrations(entryPath, regOpts),
   ]);
 
+  const lockCheck = flags.cleanLocks
+    ? cleanStaleLocks(runtime.config.stateDir, runtime.config.locksDir)
+    : {
+        inspected: inspectLocks(runtime.config.stateDir, runtime.config.locksDir),
+        removed: [] as string[],
+        keptActive: [] as string[],
+      };
+
   if (!status.ok) {
     return {
       exitCode: 1,
@@ -520,10 +535,22 @@ async function runDoctorCommand(
     };
   }
 
+  const staleLockCount = lockCheck.inspected.filter((l) => l.stale).length;
+  const activeLockCount = lockCheck.inspected.filter((l) => !l.stale).length;
+
   const enrichedPayload = {
     ...status,
     data: {
       ...status.data,
+      locks: {
+        locksDir: runtime.config.locksDir,
+        total: lockCheck.inspected.length,
+        activeCount: activeLockCount,
+        staleCount: staleLockCount,
+        cleaned: flags.cleanLocks,
+        removed: lockCheck.removed,
+        items: lockCheck.inspected,
+      },
       mcpRegistration,
     },
   };
@@ -606,6 +633,25 @@ async function runDoctorCommand(
     `Composer      : ${data.composerProvider.defaultEngine}${data.composerProvider.externalUrl ? ` -> ${data.composerProvider.externalUrl}` : ""}`,
     `Watch Folder  : ${data.watchFolder.dir} (${data.watchFolder.wavCount} WAVs)`,
     `State Dir     : ${data.bridge.stateDir}`,
+    `Locks         : ${activeLockCount} active, ${staleLockCount} stale${flags.cleanLocks ? ` (cleaned ${lockCheck.removed.length})` : ""}`,
+  );
+  if (lockCheck.inspected.length > 0) {
+    for (const item of lockCheck.inspected) {
+      const tag = item.stale
+        ? (lockCheck.removed.includes(item.lockFile) ? "[CLEANED]" : "[STALE]")
+        : item.alive
+          ? "[ACTIVE]"
+          : "[UNKNOWN]";
+      const owner = item.metadata
+        ? `PID=${item.metadata.pid}${item.metadata.action ? ` action=${item.metadata.action}` : ""}${item.metadata.projectPath ? ` project=${item.metadata.projectPath}` : ""}`
+        : "unreadable metadata";
+      lines.push(`  ${tag} ${path.basename(item.lockFile)} (${owner})`);
+    }
+    if (!flags.cleanLocks && staleLockCount > 0) {
+      lines.push("  * Run `vocaloid6-agent-bridge doctor --clean-locks` to safely remove stale locks.");
+    }
+  }
+  lines.push(
     "",
     `MCP Host Config Check (${mcpRegistration.healthyCount} healthy / ${mcpRegistration.registeredCount} registered / ${mcpRegistration.checkedExistingFiles} config files scanned):`,
   );
@@ -1163,7 +1209,7 @@ async function loadArgsSource(
   return parsed as Record<string, unknown>;
 }
 
-/** 为 --out 模式生成紧凑摘要：数组只报长度、对象只报类型，短标量原样保留，写意图指纹必定保留。 */
+/** 为 --out / --summary 模式生成紧凑摘要：数组只报长度、对象按结构提取核心指标，写意图指纹必定保留。 */
 export function summarizeResultForContext(
   res: Record<string, unknown>,
   savedTo?: string,
@@ -1174,18 +1220,76 @@ export function summarizeResultForContext(
   if (data && typeof data === "object" && !Array.isArray(data)) {
     const shape: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
-      if (key === "slice" && res.data && (res.data as Record<string, unknown>).action === "track_notes") {
-        const { trackIndex, range, truncated, parts } = value as {
-          trackIndex: number; range: unknown; truncated: boolean; parts: Array<{ returnedNotes: number }>;
+      if (
+        key === "slice" &&
+        value &&
+        typeof value === "object" &&
+        Array.isArray((value as Record<string, unknown>).parts)
+      ) {
+        const s = value as {
+          trackIndex?: number;
+          range?: unknown;
+          truncated?: boolean;
+          parts: Array<{ returnedNotes?: number }>;
         };
-        shape[key] = { trackIndex, range, truncated,
-          returnedNotes: parts.reduce((count, part) => count + part.returnedNotes, 0) };
+        const sliceSummary: Record<string, unknown> = {
+          trackIndex: s.trackIndex,
+          partsCount: s.parts.length,
+        };
+        if (s.range !== undefined) sliceSummary.range = s.range;
+        if (s.truncated !== undefined) sliceSummary.truncated = s.truncated;
+        if (s.parts.some((p) => typeof p.returnedNotes === "number")) {
+          sliceSummary.returnedNotes = s.parts.reduce(
+            (count, part) => count + (typeof part.returnedNotes === "number" ? part.returnedNotes : 0),
+            0,
+          );
+        }
+        shape[key] = sliceSummary;
       } else if (key === "overview" && value && typeof value === "object") {
         const { bpm, trackCount, totalNotes } = value as Record<string, unknown>;
         shape[key] = { bpm, trackCount, totalNotes };
       } else if (key === "diff" && value && typeof value === "object") {
-        const { changed, summary } = value as Record<string, unknown>;
-        shape[key] = { changed, summary };
+        const d = value as Record<string, unknown>;
+        const diffSummary: Record<string, unknown> = {
+          changed: d.changed,
+          summary: d.summary,
+        };
+        if (d.notesAdded !== undefined) diffSummary.notesAdded = d.notesAdded;
+        if (d.notesRemoved !== undefined) diffSummary.notesRemoved = d.notesRemoved;
+        if (d.notesModified !== undefined) diffSummary.notesModified = d.notesModified;
+        if (d.fieldChanges !== undefined) diffSummary.fieldChanges = d.fieldChanges;
+        if (d.nonTargetFieldChanges !== undefined) {
+          diffSummary.nonTargetFieldChanges = d.nonTargetFieldChanges;
+        }
+        shape[key] = diffSummary;
+      } else if (key === "report" && value && typeof value === "object") {
+        const r = value as Record<string, unknown>;
+        if (typeof r.passed === "boolean") {
+          shape[key] = {
+            passed: r.passed,
+            errorCount: r.errorCount,
+            warningCount: r.warningCount,
+            infoCount: r.infoCount,
+            totalNotesChecked: r.totalNotesChecked,
+            summaryByCategory: r.summaryByCategory,
+          };
+        } else if (typeof r.integratedLufs === "number" || typeof r.peakDbfs === "number") {
+          shape[key] = {
+            durationSec: r.durationSec,
+            integratedLufs: r.integratedLufs,
+            loudnessRangeLu: r.loudnessRangeLu,
+            peakDbfs: r.peakDbfs,
+            clippedSampleCount: r.clippedSampleCount,
+          };
+        } else {
+          shape[key] = `object(${Object.keys(r).length} keys)`;
+        }
+      } else if (key === "alignment" && value && typeof value === "object") {
+        const a = value as Record<string, unknown>;
+        shape[key] = {
+          summary: a.summary,
+          noteResultCount: Array.isArray(a.notes) ? a.notes.length : undefined,
+        };
       } else if (Array.isArray(value)) {
         shape[key] = `array(${value.length})`;
       } else if (value && typeof value === "object") {
@@ -1214,14 +1318,26 @@ async function canonicalPath(file: string): Promise<string> {
   }
 }
 
+function isSameOrInsideDir(root: string, target: string): boolean {
+  const normRoot = process.platform === "win32" ? root.toLowerCase() : root;
+  const normTarget = process.platform === "win32" ? target.toLowerCase() : target;
+  const rel = path.relative(normRoot, normTarget);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+}
+
 async function prepareOutput(file: string, config: BridgeRuntime["config"]): Promise<string> {
   if (path.extname(file).toLowerCase() !== ".json" || file.slice(path.parse(file).root.length).includes(":")) {
     throw new BridgeError("INVALID_ARGS", "--out 仅支持新建 .json 文件。");
   }
   const target = await canonicalPath(file);
-  for (const root of [config.stateDir, config.snapshotsDir, config.watchDir, config.voicebankCachePath]) {
-    const rel = path.relative(await canonicalPath(root), target);
-    if (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep)) {
+  for (const root of [
+    config.stateDir,
+    config.snapshotsDir,
+    config.locksDir,
+    config.watchDir,
+    config.voicebankCachePath,
+  ]) {
+    if (isSameOrInsideDir(await canonicalPath(root), target)) {
       throw new BridgeError("INVALID_ARGS", "--out 禁止写入 Bridge 状态目录或缓存。");
     }
   }
@@ -1231,7 +1347,6 @@ async function prepareOutput(file: string, config: BridgeRuntime["config"]): Pro
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
-  await fs.mkdir(path.dirname(target), { recursive: true });
   return target;
 }
 
@@ -1318,6 +1433,7 @@ async function runAgentCliCommand(
 
   if (outPath && res.ok === true) {
     try {
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
       await fs.writeFile(outPath, `${fullText}\n`, { encoding: "utf8", flag: "wx" });
     } catch (err) {
       // The action has completed. Keep its result so clients do not repeat mutations.

@@ -4,12 +4,22 @@
 
 ## 已完成
 
-- CLI 支持查询、批量写入、体检和编辑器指引。用 `describe --list`、`describe <action> --brief` 和 `--summary` 控制返回量。详细调教说明移至[按需参考页](../skills/vocaloid6-agent-bridge/references/workflows.md)。
-- `--out` 仅新建 Bridge 状态目录外的 JSON 文件。操作成功但输出失败时保留成功结果并警告，避免客户端重复写入。
-- 持久化写入凭证共享过期与吊销状态。工程写入和凭证更新分别加锁，受保护的修改在替换前再次检查文件指纹。外部编辑器不遵守此锁，操作期间请勿同时保存。
-- 本地 `npm run check` 通过 51 项测试，覆盖两个 MCP 入口、并发 CLI、凭证过期、外部保存和提交后错误处理。
+### 接入层与 CLI / Skill
+- **Agent CLI 与双轨分工**：保留面向人类的快捷子命令（`doctor` / `preflight` / `inspect` / `open`）与面向 Agent 的统一六动词 JSON 接口（`status` / `describe` / `query` / `command` / `review` / `editor`）。通过 `describe --list`、`describe <action> --brief` 和 `--summary`（支持 `slice`、`diff`、`preflight`、`wav_basic`、`score_audio_align` 摘要展开）控制返回量。
+- **全局 Skill 与用户级默认状态目录**：[SKILL.md](../skills/vocaloid6-agent-bridge/SKILL.md) 改为默认调用全局命令 `vocaloid6-agent-bridge`（配合 `npm link`），不再假设必须位于源码仓库根目录；详细调教说明拆至[按需参考页](../skills/vocaloid6-agent-bridge/references/workflows.md)。默认 `stateDir` 改为稳定用户级目录（Windows 为 `%LOCALAPPDATA%\vocaloid6-agent-bridge`，其他平台为 `~/.v6-bridge`，仍支持 `V6MCP_STATE_DIR` 覆盖），跨工程目录执行 CLI 时凭证、声库缓存与快照自动互通，不污染音乐工程文件夹。
+- **`--out` 安全写入**：仅允许新建状态目录外（含 Windows 大小写与 junction/symlink 归一化校验）的新 `.json` 文件，且延迟至操作成功后才建父目录，命令失败不留空目录。操作已成功但结果文件写出失败时保留成功结果并附警告，防止客户端重复写入。
 
-## 真实工程对照
+### 跨进程并发守卫、死锁自愈与大工程 IO 优化
+- **集中式元数据锁与死锁自愈**：工程写锁统一存放在 `stateDir/locks/proj_<hash>.lock`（不污染用户 `.vpr` 目录、避开网盘同步干扰），锁内记录 `pid` / `startedAt` / `host` / `projectPath` / `action` 元数据。绝不凭锁龄超时强抢活锁；仅在 `process.kill(pid, 0)` 确认本机持有进程已退出（`ESRCH`）时通过两步原子回收（`rename → unlink`）自动解除死锁。`doctor` 新增锁巡检，`doctor --clean-locks` 可安全清理确认已死 PID 的残留锁。
+- **持久化凭证并发加固**：`contexts.json` 读写补充 Windows `EPERM`/`EBUSY`/`EACCES` 短暂重试与失败 `.tmp` 清理；校验合法动作后才加锁，避免错误参数触发建锁。
+- **大伴奏工程流式 SHA-256 与减半 IO**：`computeFileSha256` 改为 `fs.createReadStream` 流式计算；写前乐观锁首步校验拆分为先验令牌、单次 `readVprArchive` 读盘后直接复用其 SHA-256 核对，避免数百 MB 含伴奏 `.vpr` 重复整盘读入内存；`beforeReplace` 替换前继续走流式二次校验防打包期间外部保存覆盖。
+
+### 服务端上下文减负三件套（CLI 与纯 MCP 双向受益）
+- **服务端写前后字段级差异核对**：`computeSequenceDiff` 升级返回全工程 `fieldChanges`（如 `aiExp.amplitudeStart: 625`）、仅含变动 Part 的 `byPart` 明细与 `trackLevelChanges`；支持可选 `expectedChangedFields` 检出 `nonTargetFieldChanges`，无需写后再全量回读核对。
+- **音符内部字段筛选（`noteFields`）**：`track_notes` 支持 `noteFields`（含点分 `aiExp.<key>` 如 `aiExp.vibratoFollowingDepth`），始终保留稳定定位字段 `noteIndex`，与全量投影一致。
+- **按条件批量调教与 `dryRun` 预览**：`tune_ai_expression` 支持 `where` 条件过滤（`minDuration` / `maxDuration` / `minPitch` / `maxPitch` / `lyricIn` / `lyricNotIn` / `lyricPattern` / `langID` / `isProtected` / `isAiVibratoEnabled` / `aiExp` 区间阈值），未命中音符严格零改动；`tune_ai_expression` 与 `batch` 均支持 `dryRun: true` 内存预览（零打包、零快照、零写盘、保留 `contextId` 供确认后直接复用）。
+
+## 真实工程对照（基线测量）
 
 约 92.5 MB 的私人工程包含两条 AI 人声轨、两条音频轨、8 个声乐 Part 和 625 个音符。每组从独立副本开始。仓库只保留统计结果。
 
@@ -20,9 +30,9 @@
 | 其中一次性 Skill 或工具定义 | 555 | 314 | 1,191 |
 | 其中全量组四次音符查询返回 | 809 | 228,560 | 228,562 |
 
-全量组中，Lite 将工具定义缩短了约 74%，整个任务只减少约 0.37%。逐音符返回的表现力参数占据了大部分上下文。CLI 将大结果保留在本地，脚本读取后只回传摘要。需要模型逐个审阅所有参数时，不能直接套用这一节省比例。
+全量组中，Lite 将工具定义缩短了约 74%，整个任务只减少约 0.37%。逐音符返回的表现力参数（以及写后为了核对再次全量回读）占据了绝大部分上下文。基于这一测量结论，v1.2 直接将**字段级差异核对**、**`noteFields` 音符字段筛选**与 **`where` 条件批量调教 + `dryRun` 预览**下沉到服务端，使纯 MCP 与 CLI 客户端无需全量传输音符也能完成筛选、调教与核对闭环；复杂自定义脚本加工则继续通过 CLI `--out` 在本地闭环。
 
-### 测试方法与边界
+### 基线测试方法与边界
 
 1. 各入口查询 `tune_ai_expression`、`batch` 参数和工程概览，执行预检。
 2. 使用 `track_notes` 读取两轨，设置 `includeAiExp=true`，全量组上限 700，抽样组上限 8。最后一次写前查询签发凭证。
@@ -34,12 +44,9 @@
 
 ## 后续计划
 
-以下均为待开发项，优先级按本次测量排序。
+以下为剩余待开发项，按实测收益排序：
 
 | 优先级 | 工作 | 验收标准 |
 | --- | --- | --- |
-| P0 | 为两种 MCP 提供受限的本地结果文件输出 | 默认行为兼容现有调用。只能在配置目录新建文件，拒绝越界、链接逃逸和覆盖，保留凭证、警告及截断标志 |
-| P0 | 服务端音符统计与写前写后差异核对 | 返回各轨、Part 和字段的变化数量，能识别非目标改动，结果与全量比对一致 |
-| P1 | 音符内部字段筛选 | 可仅读取索引、时值或指定 AI 参数。保留稳定定位信息，与全量投影一致 |
-| P1 | 按条件批量调教 | 支持区间、时长和参数条件，提供命中预览。沿用凭证与单次快照，验证未命中音符不变 |
-| P2 | 用合成夹具建立可重复的 Token 基准 | 分开统计工具定义、请求和返回量，对比三种入口，记录分词器、截断策略和数据规模，再评估是否继续压缩工具定义 |
+| P1 | 用合成夹具建立可重复的 Token 基准脚本 | 分开统计工具定义、请求和返回量，对比三种入口及服务端新原语（`noteFields` / `where` / `diff`）前后的收益，记录分词器、截断策略和数据规模 |
+| P2 | 评估是否为混用宿主按需提供 MCP 本地文件输出开关 | 仅在显式配置白名单输出目录（如 `V6MCP_OUTPUT_DIR`）时启用；默认关闭，不增加纯 MCP 客户端的工具面与路径风险 |

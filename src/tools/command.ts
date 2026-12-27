@@ -1,4 +1,4 @@
-import { acquireLock } from "../guard/lock.js";
+import { acquireLock, getProjectLockPath } from "../guard/lock.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ScaleName, StructureName } from "../compose/generator.js";
@@ -19,8 +19,11 @@ import { exportSequenceToMidiFile } from "../score/midi-export.js";
 import type { MonophonicStrategy } from "../score/types.js";
 import {
   applyAiExpressionTuning,
+  compileNoteFilter,
+  matchesNoteFilter,
   upsertMidiEffect,
   type AiExpressionPresetName,
+  type CompiledNoteFilter,
 } from "../tuning/ai-params.js";
 import { transformPartCurve, type CurveTransformOp } from "../tuning/curves.js";
 import {
@@ -179,8 +182,26 @@ const GUARDED_MUTATION_ACTIONS = new Set<string>([
 
 const MAX_BATCH_OPERATIONS = 50;
 
+const PROJECT_WRITE_LOCK_ACTIONS = new Set<string>([
+  "create_project",
+  "compose_draft",
+  "import_score",
+  "rollback",
+  "batch",
+  ...GUARDED_MUTATION_ACTIONS,
+]);
+
+function extractExpectedChangedFields(args: Record<string, unknown>): string[] | undefined {
+  if (!Array.isArray(args.expectedChangedFields)) return undefined;
+  const list = args.expectedChangedFields
+    .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    .map((x) => x.trim());
+  return list.length > 0 ? list : undefined;
+}
+
 /**
  * 执行受乐观锁 + 分层自动本地快照 + 单次打包原子写盘保护的已有工程修改。
+ * 当 args.dryRun=true（且为 batch / tune_ai_expression）时，仅在内存预览命中与结构化 Diff，不写盘、不建快照、不消费 contextId。
  */
 async function executeGuardedMutation(
   runtime: BridgeRuntime,
@@ -193,28 +214,66 @@ async function executeGuardedMutation(
 ): Promise<ToolResult<Record<string, unknown>>> {
   const args = params.args ?? {};
   const expectedEffect: ExpectedEffect = params.expectedEffect ?? "allowAlreadySatisfied";
+  const isDryRun =
+    args.dryRun === true && (params.action === "tune_ai_expression" || params.action === "batch");
+  const expectedFields = extractExpectedChangedFields(args);
+  const diffOpts = expectedFields ? { expectedFields } : undefined;
   const projectPath = runtime.resolveProjectPath(
     typeof args.projectPath === "string" ? args.projectPath : undefined,
   );
 
-  // 1. 校验乐观锁 writeIntent contextId 与磁盘 SHA-256
-  const token = await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
-
-  // 2. 无损读取最新 .vpr，保留写前 sequence 深拷贝与 extraEntries 浅引用列表（音频字节零拷贝）
+  // 1. 先做轻量凭证校验（无需先读盘算大文件哈希），再单次读取 .vpr 并复用其 SHA-256 完成乐观锁核对
+  const token = runtime.contextGuard.verifyWriteContextToken(params.contextId, projectPath);
   const archive = await readVprArchive(projectPath);
-  if (archive.sha256 !== token.fileSha256) throw new BridgeError("STALE_CONTEXT", "读取期间工程已改变。");
+  await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath, archive.sha256);
+
   const beforeClone = structuredClone(archive.sequence);
   const beforeExtraEntries = [...archive.extraEntries];
 
-  // 3. 在内存中执行修改（允许安全增删 Project/Audio/* 音频资产）
+  // 2. 在内存中执行修改（允许安全增删 Project/Audio/* 音频资产）
   const mutationInfo = await mutate(archive.sequence, args, archive.extraEntries);
+
+  // 3. 预览模式（dryRun）：零打包、零快照、零写盘、保留 contextId 供确认后直接复用
+  if (isDryRun) {
+    const beforeJson = JSON.stringify(beforeClone);
+    const afterJson = JSON.stringify(archive.sequence);
+    const previewAfterHash =
+      beforeJson === afterJson ? archive.sha256 : computeSha256(Buffer.from(afterJson, "utf8"));
+    const previewDiff = computeSequenceDiff(
+      beforeClone,
+      archive.sequence,
+      archive.sha256,
+      previewAfterHash,
+      diffOpts,
+    );
+    const payload: Record<string, unknown> = {
+      action: params.action,
+      dryRun: true,
+      projectPath: archive.filePath,
+      fileSha256: archive.sha256,
+      contextIdPreserved: true,
+      summary: mutationInfo.summary,
+      diff: previewDiff,
+    };
+    if (mutationInfo.details) {
+      payload.details = mutationInfo.details;
+    }
+    const opts: { warnings?: string[]; nextStepHint: string } = {
+      nextStepHint:
+        "dryRun 预览完成，未修改磁盘也未消耗 contextId；确认命中范围与 diff 无误后去掉 dryRun=true 即可正式落盘。",
+    };
+    if (mutationInfo.warnings && mutationInfo.warnings.length > 0) {
+      opts.warnings = mutationInfo.warnings;
+    }
+    return okResult(payload, opts);
+  }
 
   // 4. 仅执行一次打包（内置 phoneme 红线门禁 + 音频 STORE/DEFLATE_FAST 策略），直接复用于落盘
   const packedBuf = await packVprBuffer(archive.sequence, archive.extraEntries, {
     audioCompression: runtime.config.audioZipCompression,
   });
   const packedSha = computeSha256(packedBuf);
-  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, packedSha);
+  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, packedSha, diffOpts);
 
   if (!diff.changed && expectedEffect === "mustChange") {
     throw new BridgeError(
@@ -252,6 +311,7 @@ async function executeGuardedMutation(
     archive.sequence,
     archive.sha256,
     written.sha256,
+    diffOpts,
   );
 
   const okOpts: { warnings?: string[]; nextStepHint: string } = {
@@ -299,13 +359,18 @@ export async function handleCommand(
   runtime: BridgeRuntime,
   params: CommandParams,
 ): Promise<ToolResult<Record<string, unknown>>> {
+  const isDryRun =
+    params.args?.dryRun === true && (params.action === "tune_ai_expression" || params.action === "batch");
   const explicit = params.args?.projectPath;
   const target = (typeof explicit === "string" && explicit.trim()) || runtime.activeProjectPath;
-  if (!target || ["configure_voicebank", "import_template_voicebanks", "export_score"].includes(params.action)) {
+  if (!target || isDryRun || !PROJECT_WRITE_LOCK_ACTIONS.has(params.action)) {
     return executeCommand(runtime, params);
   }
   const projectPath = path.resolve(target);
-  const release = acquireLock(`${projectPath}.v6-bridge.lock`);
+  const lockFile = getProjectLockPath(runtime.config.locksDir, projectPath);
+  const release = acquireLock(lockFile, {
+    metadata: { projectPath, action: params.action },
+  });
   try {
     return await executeCommand(runtime, params);
   } finally {
@@ -1368,6 +1433,8 @@ async function applyInMemoryMutation(
       const startTick = typeof a.barStart === "number" ? barToTick(a.barStart, timeSigs) : 0;
       const endTick =
         typeof a.barEnd === "number" ? barToTick(a.barEnd + 1, timeSigs) : Number.MAX_SAFE_INTEGER;
+      const noteFilter: CompiledNoteFilter | null =
+        a.where !== undefined ? compileNoteFilter(a.where) : null;
 
       const tuneOpts: Parameters<typeof applyAiExpressionTuning>[2] = {};
       if (typeof a.preset === "string") tuneOpts.preset = a.preset as AiExpressionPresetName;
@@ -1387,34 +1454,53 @@ async function applyInMemoryMutation(
       let totalModified = 0;
       let presetApplied: string | null = null;
       const touchedParts: number[] = [];
+      const matchedByPart: Array<{ partIndex: number; count: number; sampleNoteIndices: number[] }> = [];
 
       for (const pi of targetPartIndices) {
         const part = track.parts[pi] as VprVocalPart;
         const allNotes = part.notes ?? [];
         const partOffset = part.pos ?? 0;
 
-        let targetNotes: VprNote[];
+        let candidates: Array<{ index: number; note: VprNote }>;
         if (Array.isArray(a.noteIndices) && a.noteIndices.length > 0 && targetPartIndices.length === 1) {
-          targetNotes = [];
+          candidates = [];
           for (const rawIdx of a.noteIndices) {
             if (typeof rawIdx === "number" && Number.isInteger(rawIdx) && allNotes[rawIdx]) {
-              targetNotes.push(allNotes[rawIdx]!);
+              candidates.push({ index: rawIdx, note: allNotes[rawIdx]! });
             }
           }
         } else {
-          targetNotes = allNotes.filter((n) => {
+          candidates = [];
+          for (let ni = 0; ni < allNotes.length; ni++) {
+            const n = allNotes[ni];
+            if (!n) continue;
             const absPos = partOffset + n.pos;
-            return absPos >= startTick && absPos < endTick;
-          });
+            if (absPos >= startTick && absPos < endTick) {
+              candidates.push({ index: ni, note: n });
+            }
+          }
         }
 
-        if (targetNotes.length === 0 && targetPartIndices.length > 1) {
+        const matched = noteFilter
+          ? candidates.filter(({ note }) => matchesNoteFilter(note, noteFilter))
+          : candidates;
+
+        if (matched.length === 0 && (targetPartIndices.length > 1 || noteFilter !== null)) {
           continue;
         }
-        const res = applyAiExpressionTuning(part, targetNotes, tuneOpts);
+        const res = applyAiExpressionTuning(
+          part,
+          matched.map((m) => m.note),
+          tuneOpts,
+        );
         totalModified += res.modifiedNoteCount;
         if (res.presetApplied) presetApplied = res.presetApplied;
         touchedParts.push(pi);
+        matchedByPart.push({
+          partIndex: pi,
+          count: matched.length,
+          sampleNoteIndices: matched.slice(0, 20).map((m) => m.index),
+        });
       }
 
       return {
@@ -1422,6 +1508,8 @@ async function applyInMemoryMutation(
         details: {
           affectedPartIndices: touchedParts,
           modifiedNoteCount: totalModified,
+          matchedCount: totalModified,
+          matchedByPart,
           presetApplied,
         },
       };

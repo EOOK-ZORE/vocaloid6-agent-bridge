@@ -19,6 +19,7 @@ export class BridgeRuntime {
       ? {
           stateDir: resolvedStateDir,
           snapshotsDir: path.join(resolvedStateDir, "snapshots"),
+          locksDir: path.join(resolvedStateDir, "locks"),
           voicebankCachePath: path.join(resolvedStateDir, "voicebanks.local.json"),
           watchDir: path.join(resolvedStateDir, "watch"),
         }

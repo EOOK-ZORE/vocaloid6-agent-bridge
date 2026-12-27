@@ -5,9 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { vi, afterEach, describe, expect, it } from "vitest";
 import { runCliCommand } from "../src/cli.js";
+import { getDefaultStateDir } from "../src/config.js";
+import { getProjectLockPath, inspectLocks } from "../src/guard/lock.js";
 import { BridgeRuntime } from "../src/runtime.js";
 import { handleCommand } from "../src/tools/command.js";
 import { handleQuery } from "../src/tools/query.js";
+import { computeFileSha256, readVprArchive } from "../src/vpr/archive.js";
 import { buildBaselineVprBuffer } from "./fixtures/make-fixture.js";
 
 const tempDirs: string[] = [];
@@ -381,6 +384,8 @@ describe("Agent CLI safety and compact views", () => {
       args: { projectPath: vprPath, trackIndex: 0, edits: [{ noteIndex: 0, number: 67 }] } }))
       .rejects.toMatchObject({ code: "STALE_CONTEXT" });
     expect(await fs.readFile(vprPath, "utf8")).toBe("external save");
+    const projectLock = getProjectLockPath(runtime.config.locksDir, vprPath);
+    await expect(fs.access(projectLock)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(fs.access(vprPath + ".v6-bridge.lock")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
@@ -455,4 +460,368 @@ describe("Agent CLI safety and compact views", () => {
     expect(writes.filter(w => w.ok)).toHaveLength(1);
     expect(["BRIDGE_BUSY", "STALE_CONTEXT"]).toContain(writes.find(w => !w.ok).error.code);
   }, 30000);
+});
+
+describe("v1.2 hardening: centralized locks, stale recovery, stateDir & CLI safety", () => {
+  it("auto-reclaims confirmed-dead PID lock, never steals live lock, and doctor --clean-locks cleans only stale locks", async () => {
+    const { dir, vprPath, freshRuntime } = await makeWorkspace();
+    const runtime = freshRuntime();
+    const lockFile = getProjectLockPath(runtime.config.locksDir, vprPath);
+    await fs.mkdir(runtime.config.locksDir, { recursive: true });
+
+    // 1. 写入已退出进程（极高不可能存活 PID）的死锁，写入应自动两步安全回收
+    const deadPid = 999999;
+    await fs.writeFile(
+      lockFile,
+      JSON.stringify({
+        pid: deadPid,
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        host: os.hostname(),
+        projectPath: vprPath,
+        action: "batch",
+      }),
+    );
+    const q = await handleQuery(runtime, {
+      action: "project_overview",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath },
+    });
+    if (!q.ok) throw new Error("query failed");
+    const edit = await handleCommand(runtime, {
+      action: "edit_notes",
+      contextId: String(q.data.contextId),
+      args: { projectPath: vprPath, trackIndex: 0, edits: [{ noteIndex: 0, number: 65 }] },
+    });
+    expect(edit.ok).toBe(true);
+    await expect(fs.access(lockFile)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 2. 写入当前存活 PID 的锁：绝不抢锁，报错附带 owner 元数据
+    await fs.writeFile(
+      lockFile,
+      JSON.stringify({
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        host: os.hostname(),
+        projectPath: vprPath,
+        action: "edit_notes",
+      }),
+    );
+    const q2 = await handleQuery(runtime, {
+      action: "project_overview",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath },
+    });
+    if (!q2.ok) throw new Error("query failed");
+    await expect(
+      handleCommand(runtime, {
+        action: "edit_notes",
+        contextId: String(q2.data.contextId),
+        args: { projectPath: vprPath, trackIndex: 0, edits: [{ noteIndex: 0, number: 66 }] },
+      }),
+    ).rejects.toMatchObject({
+      code: "BRIDGE_BUSY",
+      details: { owner: { pid: process.pid, action: "edit_notes" } },
+    });
+
+    // 3. 另放一个死锁，验证 doctor --clean-locks 只清死锁不碰活锁
+    const staleOtherLock = path.join(runtime.config.locksDir, "proj_deadbeefdeadbeef.lock");
+    await fs.writeFile(
+      staleOtherLock,
+      JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString(), host: os.hostname() }),
+    );
+    expect(inspectLocks(runtime.config.stateDir, runtime.config.locksDir)).toHaveLength(2);
+
+    const docRes = await runCliCommand(["doctor", "--clean-locks", "--json"], {
+      runtime,
+      cwd: dir,
+      configCandidatesOverride: [],
+    });
+    expect(docRes?.exitCode).toBe(0);
+    const docJson = parseStdout(docRes!.stdout);
+    const locksReport = (docJson.data as Record<string, unknown>).locks as {
+      removed: string[];
+      activeCount: number;
+      staleCount: number;
+    };
+    expect(locksReport.removed).toContain(staleOtherLock);
+    expect(locksReport.activeCount).toBe(1);
+    await expect(fs.access(staleOtherLock)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.access(lockFile)).resolves.toBeUndefined();
+    await fs.unlink(lockFile);
+  });
+
+  it("defers --out directory creation, blocks case-variant stateDir on Windows, expands review summary, and uses user-level default stateDir", async () => {
+    const { dir, vprPath, freshRuntime } = await makeWorkspace();
+    const runtime = freshRuntime();
+
+    // 1. 失败命令不应提前建出 --out 父目录
+    const missingDir = path.join(dir, "never-created");
+    const failedOut = await runCliCommand(
+      [
+        "command",
+        "edit_notes",
+        "--project",
+        vprPath,
+        "--set",
+        "trackIndex=0",
+        "--set",
+        'edits=[{"noteIndex":0,"number":66}]',
+        "--out",
+        path.join(missingDir, "res.json"),
+      ],
+      { runtime, cwd: dir },
+    );
+    expect(failedOut?.exitCode).toBe(1);
+    await expect(fs.access(missingDir)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 2. 尚未创建 stateDir 时，大小写变体路径在 Windows 上也必须被拦截
+    if (process.platform === "win32") {
+      const upperStateOut = await runCliCommand(
+        ["query", "project_overview", "--project", vprPath, "--out", ".V6-BRIDGE/leak.json"],
+        { runtime, cwd: dir },
+      );
+      expect(upperStateOut?.exitCode).toBe(1);
+      expect((parseStdout(upperStateOut!.stdout).error as Record<string, unknown>).code).toBe("INVALID_ARGS");
+    }
+
+    // 3. review preflight --summary 展开关键计数；track_notes --fields slice --summary 仍保留切片摘要
+    const pfSummary = await runCliCommand(
+      ["review", "preflight", "--project", vprPath, "--summary"],
+      { runtime, cwd: dir },
+    );
+    expect(pfSummary?.exitCode).toBe(0);
+    const pfData = parseStdout(pfSummary!.stdout).data as { report: Record<string, unknown> };
+    expect(typeof pfData.report.passed).toBe("boolean");
+    expect(typeof pfData.report.errorCount).toBe("number");
+
+    const sliceSummary = await runCliCommand(
+      ["query", "track_notes", "--project", vprPath, "--set", "trackIndex=0", "--fields", "slice", "--summary"],
+      { runtime, cwd: dir },
+    );
+    expect(sliceSummary?.exitCode).toBe(0);
+    const slData = parseStdout(sliceSummary!.stdout).data as { slice: Record<string, unknown> };
+    expect(slData.slice.trackIndex).toBe(0);
+    expect(typeof slData.slice.returnedNotes).toBe("number");
+
+    // 4. 默认 stateDir 位于稳定用户级目录（不依赖 cwd）
+    const defDir = getDefaultStateDir();
+    expect(path.isAbsolute(defDir)).toBe(true);
+    expect(defDir).not.toBe(path.join(dir, ".v6-bridge"));
+
+    // 5. 流式 SHA-256 与 readVprArchive 哈希一致
+    const streamSha = await computeFileSha256(vprPath);
+    const archive = await readVprArchive(vprPath);
+    expect(streamSha).toBe(archive.sha256);
+
+    // 6. CLI 子命令下 --full 不再被静默吞掉
+    const entry = path.resolve("dist/src/index.js");
+    const fullFlagRes = await promisify(execFile)(
+      process.execPath,
+      [entry, "query", "project_overview", "--project", vprPath, "--full"],
+      { cwd: dir, env: { ...process.env, V6MCP_STATE_DIR: runtime.config.stateDir } },
+    ).then(
+      (r) => ({ code: 0, stdout: r.stdout }),
+      (e: { code?: number; stdout?: string }) => ({ code: e.code ?? 1, stdout: e.stdout ?? "" }),
+    );
+    expect(fullFlagRes.code).toBe(1);
+    expect((parseStdout(fullFlagRes.stdout).error as Record<string, unknown>).code).toBe("INVALID_ARGS");
+  });
+});
+
+describe("v1.2 server primitives: noteFields, conditional tuning + dryRun, and field-level diff verification", () => {
+  it("projects requested noteFields (including dotted aiExp.*) while preserving noteIndex and matching full output", async () => {
+    const { vprPath, freshRuntime } = await makeWorkspace();
+    const runtime = freshRuntime();
+
+    const full = await handleQuery(runtime, {
+      action: "track_notes",
+      args: { projectPath: vprPath, trackIndex: 0, includeAiExp: true },
+    });
+    const projected = await handleQuery(runtime, {
+      action: "track_notes",
+      args: {
+        projectPath: vprPath,
+        trackIndex: 0,
+        noteFields: ["duration", "lyric", "aiExp.vibratoFollowingDepth"],
+      },
+    });
+    expect(full.ok && projected.ok).toBe(true);
+    if (!full.ok || !projected.ok) return;
+
+    const fullNotes = ((full.data.slice as { parts: Array<{ notes: Array<Record<string, unknown>> }> }).parts[0]!).notes;
+    const projPart = (projected.data.slice as {
+      parts: Array<{ noteFields: string[]; notes: Array<Record<string, unknown>> }>;
+    }).parts[0]!;
+    expect(projPart.noteFields).toEqual(["noteIndex", "duration", "lyric", "aiExp.vibratoFollowingDepth"]);
+    expect(projPart.notes.length).toBe(fullNotes.length);
+
+    for (let i = 0; i < fullNotes.length; i++) {
+      const p = projPart.notes[i]!;
+      const f = fullNotes[i]!;
+      expect(Object.keys(p).sort()).toEqual(["aiExp", "duration", "lyric", "noteIndex"]);
+      expect(p.noteIndex).toBe(f.noteIndex);
+      expect(p.duration).toBe(f.duration);
+      expect(p.lyric).toBe(f.lyric);
+      expect(p.aiExp).toEqual({
+        vibratoFollowingDepth: (f.aiExp as Record<string, number>).vibratoFollowingDepth,
+      });
+    }
+
+    // 校验非法字段与 dense 互斥
+    await expect(
+      handleQuery(runtime, {
+        action: "track_notes",
+        args: { projectPath: vprPath, trackIndex: 0, noteFields: ["nope"] },
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    await expect(
+      handleQuery(runtime, {
+        action: "track_notes",
+        args: { projectPath: vprPath, trackIndex: 0, dense: true, noteFields: ["lyric"] },
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGS" });
+  });
+
+  it("supports conditional tune_ai_expression with dryRun preview, zero unintended edits, and expectedChangedFields check", async () => {
+    const { vprPath, freshRuntime } = await makeWorkspace();
+    const runtime = freshRuntime();
+
+    // 先把第 0 个音符拉长到 960 tick，第 1 个音符保持短音 480 tick
+    const q0 = await handleQuery(runtime, {
+      action: "track_notes",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath, trackIndex: 0, includeAiExp: true },
+    });
+    if (!q0.ok) throw new Error("query failed");
+    const prep = await handleCommand(runtime, {
+      action: "edit_notes",
+      contextId: String(q0.data.contextId),
+      args: {
+        projectPath: vprPath,
+        trackIndex: 0,
+        edits: [
+          { noteIndex: 0, duration: 960 },
+          { noteIndex: 1, duration: 240 },
+        ],
+      },
+    });
+    expect(prep.ok).toBe(true);
+    if (!prep.ok) return;
+    expect((prep.data.diff as { fieldChanges?: Record<string, number> }).fieldChanges).toMatchObject({
+      duration: expect.any(Number),
+    });
+
+    const beforeSha = await computeFileSha256(vprPath);
+    const beforeArchive = await readVprArchive(vprPath);
+    const beforeNotes = (
+      beforeArchive.sequence.tracks[0]!.parts[0] as { notes: Array<Record<string, unknown>> }
+    ).notes;
+    const expectedLongCount = beforeNotes.filter((n) => Number(n.duration) >= 720).length;
+    expect(expectedLongCount).toBeGreaterThanOrEqual(1);
+    expect(expectedLongCount).toBeLessThan(beforeNotes.length);
+
+    const q1 = await handleQuery(runtime, {
+      action: "project_overview",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath },
+    });
+    if (!q1.ok) throw new Error("query failed");
+    const ctxId = String(q1.data.contextId);
+
+    // 1. dryRun=true 预览：只命中 duration>=720 的音符，不改盘、不建快照、不消费 contextId
+    const preview = await handleCommand(runtime, {
+      action: "tune_ai_expression",
+      contextId: ctxId,
+      args: {
+        projectPath: vprPath,
+        trackIndex: 0,
+        where: { minDuration: 720 },
+        aiExpSet: { vibratoFollowingDepth: 0.78 },
+        expectedChangedFields: ["aiExp.vibratoFollowingDepth"],
+        dryRun: true,
+      },
+    });
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) return;
+    expect(preview.data.dryRun).toBe(true);
+    expect(preview.data.contextIdPreserved).toBe(true);
+    expect(await computeFileSha256(vprPath)).toBe(beforeSha);
+
+    const previewDiff = preview.data.diff as {
+      fieldChanges?: Record<string, number>;
+      nonTargetFieldChanges?: Record<string, number>;
+      byPart?: Array<{ trackIndex: number; partIndex: number; notesModified: number }>;
+    };
+    expect(previewDiff.fieldChanges).toEqual({ "aiExp.vibratoFollowingDepth": expectedLongCount });
+    expect(previewDiff.nonTargetFieldChanges).toEqual({});
+    expect(previewDiff.byPart?.[0]?.notesModified).toBe(expectedLongCount);
+
+    // 2. 用同一个 contextId 正式提交，并验证未命中音符完全不变
+    const commit = await handleCommand(runtime, {
+      action: "tune_ai_expression",
+      contextId: ctxId,
+      args: {
+        projectPath: vprPath,
+        trackIndex: 0,
+        where: { minDuration: 720 },
+        aiExpSet: { vibratoFollowingDepth: 0.78 },
+        expectedChangedFields: ["aiExp.vibratoFollowingDepth"],
+      },
+    });
+    expect(commit.ok).toBe(true);
+    if (!commit.ok) return;
+    const commitDiff = commit.data.diff as {
+      fieldChanges?: Record<string, number>;
+      nonTargetFieldChanges?: Record<string, number>;
+    };
+    expect(commitDiff.fieldChanges).toEqual({ "aiExp.vibratoFollowingDepth": expectedLongCount });
+    expect(commitDiff.nonTargetFieldChanges).toEqual({});
+
+    const afterArchive = await readVprArchive(vprPath);
+    const afterNotes = (
+      afterArchive.sequence.tracks[0]!.parts[0] as { notes: Array<Record<string, unknown>> }
+    ).notes;
+    for (let i = 0; i < afterNotes.length; i++) {
+      if (Number(beforeNotes[i]!.duration) >= 720) {
+        expect((afterNotes[i]!.aiExp as Record<string, number>).vibratoFollowingDepth).toBe(0.78);
+      } else {
+        // 未命中音符与改前完全一致
+        expect(afterNotes[i]).toEqual(beforeNotes[i]);
+      }
+    }
+
+    // 3. 验证 expectedChangedFields 能精准揪出非目标字段变动
+    const q2 = await handleQuery(runtime, {
+      action: "project_overview",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath },
+    });
+    if (!q2.ok) throw new Error("query failed");
+    const batchPreview = await handleCommand(runtime, {
+      action: "batch",
+      contextId: String(q2.data.contextId),
+      args: {
+        projectPath: vprPath,
+        dryRun: true,
+        expectedChangedFields: ["aiExp.amplitudeStart"],
+        operations: [
+          {
+            action: "tune_ai_expression",
+            args: {
+              trackIndex: 0,
+              aiExpSet: { amplitudeStart: 0.62, amplitudeEnd: 0.41 },
+            },
+          },
+        ],
+      },
+    });
+    expect(batchPreview.ok).toBe(true);
+    if (!batchPreview.ok) return;
+    const bDiff = batchPreview.data.diff as {
+      fieldChanges?: Record<string, number>;
+      nonTargetFieldChanges?: Record<string, number>;
+    };
+    expect(bDiff.fieldChanges?.["aiExp.amplitudeStart"]).toBe(afterNotes.length);
+    expect(bDiff.nonTargetFieldChanges).toEqual({ "aiExp.amplitudeEnd": afterNotes.length });
+  });
 });

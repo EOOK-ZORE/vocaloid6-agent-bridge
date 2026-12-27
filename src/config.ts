@@ -4,10 +4,12 @@ import path from "node:path";
 export type AudioZipCompressionMode = "STORE" | "DEFLATE_FAST";
 
 export interface BridgeConfig {
-  /** 本地运行时状态目录（默认项目工作目录下 .v6-bridge 或由 V6MCP_STATE_DIR 指定） */
+  /** 本地运行时状态目录（默认用户级目录，可由 V6MCP_STATE_DIR 指定） */
   stateDir: string;
   /** 本地快照目录 */
   snapshotsDir: string;
+  /** 工程与状态并发互斥锁目录 */
+  locksDir: string;
   /** 本地模板采集声库缓存文件路径 */
   voicebankCachePath: string;
   /** 热文件夹（用户手动导出干声 WAV 目录） */
@@ -39,12 +41,23 @@ export function isTruthyEnv(value: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
-export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
+export function getDefaultStateDir(): string {
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "vocaloid6-agent-bridge");
+  }
+  return path.join(os.homedir(), ".v6-bridge");
+}
+
+export function loadBridgeConfig(_cwd?: string): BridgeConfig {
   const stateDir = path.resolve(
-    process.env.V6MCP_STATE_DIR || path.join(cwd, ".v6-bridge"),
+    process.env.V6MCP_STATE_DIR || getDefaultStateDir(),
   );
   const snapshotsDir = path.resolve(
     process.env.V6MCP_SNAPSHOTS_DIR || path.join(stateDir, "snapshots"),
+  );
+  const locksDir = path.resolve(
+    process.env.V6MCP_LOCKS_DIR || path.join(stateDir, "locks"),
   );
   const voicebankCachePath = path.resolve(
     process.env.V6MCP_VOICEBANK_CACHE || path.join(stateDir, "voicebanks.local.json"),
@@ -75,6 +88,7 @@ export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
   const config: BridgeConfig = {
     stateDir,
     snapshotsDir,
+    locksDir,
     voicebankCachePath,
     watchDir,
     maxSnapshotsPerProject,

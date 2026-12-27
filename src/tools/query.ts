@@ -189,6 +189,7 @@ export async function handleQuery(
       includeMidiEffects?: boolean;
       includeControllers?: boolean;
       dense?: boolean;
+      noteFields?: string[];
       maxNotes?: number;
     } = {
       trackIndex: args.trackIndex,
@@ -200,6 +201,9 @@ export async function handleQuery(
     if (typeof args.includeMidiEffects === "boolean") sliceOpts.includeMidiEffects = args.includeMidiEffects;
     if (typeof args.includeControllers === "boolean") sliceOpts.includeControllers = args.includeControllers;
     if (typeof args.dense === "boolean") sliceOpts.dense = args.dense;
+    if (Array.isArray(args.noteFields)) {
+      sliceOpts.noteFields = args.noteFields.filter((f): f is string => typeof f === "string");
+    }
     if (typeof args.maxNotes === "number") sliceOpts.maxNotes = args.maxNotes;
 
     const slice = queryTrackSlice(archive.sequence, sliceOpts);

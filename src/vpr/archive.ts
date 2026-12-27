@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import JSZip from "jszip";
@@ -83,9 +84,17 @@ export function computeSha256(buf: Buffer | Uint8Array): string {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
+/**
+ * 流式计算磁盘文件 SHA-256，避免对数百 MB 含伴奏 .vpr 整块读入内存。
+ */
 export async function computeFileSha256(filePath: string): Promise<string> {
-  const buf = await fs.readFile(filePath);
-  return computeSha256(buf);
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fsSync.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 /**

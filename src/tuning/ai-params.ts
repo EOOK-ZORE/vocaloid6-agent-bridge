@@ -1,5 +1,6 @@
 import { BridgeError } from "../types/protocol.js";
 import type { VprAiExp, VprMidiEffect, VprNote, VprVocalPart } from "../types/vpr.js";
+import { parsePitchInput } from "../voicebanks/registry.js";
 import { AI_EXP_KEYS, createDefaultAiExp } from "../vpr/constants.js";
 
 /**
@@ -182,6 +183,187 @@ export function upsertMidiEffect(
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, Number(v.toFixed(4))));
+}
+
+export interface AiExpRangePredicate {
+  min?: number;
+  max?: number;
+  eq?: number;
+}
+
+export type AiExpFieldKey = (typeof AI_EXP_KEYS)[number];
+
+export interface NoteFilterCondition {
+  minDuration?: number;
+  maxDuration?: number;
+  minPitch?: number | string;
+  maxPitch?: number | string;
+  lyricIn?: string[];
+  lyricNotIn?: string[];
+  lyricPattern?: string;
+  langID?: number;
+  isProtected?: boolean;
+  isAiVibratoEnabled?: boolean;
+  aiExp?: Partial<Record<AiExpFieldKey, AiExpRangePredicate>>;
+}
+
+export interface CompiledNoteFilter {
+  minDuration?: number;
+  maxDuration?: number;
+  minPitch?: number;
+  maxPitch?: number;
+  lyricIn?: Set<string>;
+  lyricNotIn?: Set<string>;
+  lyricRegex?: RegExp;
+  langID?: number;
+  isProtected?: boolean;
+  isAiVibratoEnabled?: boolean;
+  aiExp?: Array<{ key: AiExpFieldKey; min?: number; max?: number; eq?: number }>;
+}
+
+const AI_EXP_KEY_SET = new Set<string>(AI_EXP_KEYS);
+
+export function compileNoteFilter(raw: unknown): CompiledNoteFilter {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new BridgeError("INVALID_ARGS", "where 必须是对象。");
+  }
+  const obj = raw as Record<string, unknown>;
+  const compiled: CompiledNoteFilter = {};
+
+  if (obj.minDuration !== undefined) {
+    if (typeof obj.minDuration !== "number" || !Number.isFinite(obj.minDuration) || obj.minDuration < 0) {
+      throw new BridgeError("INVALID_ARGS", "where.minDuration 必须是非负有限数字。");
+    }
+    compiled.minDuration = obj.minDuration;
+  }
+  if (obj.maxDuration !== undefined) {
+    if (typeof obj.maxDuration !== "number" || !Number.isFinite(obj.maxDuration) || obj.maxDuration < 0) {
+      throw new BridgeError("INVALID_ARGS", "where.maxDuration 必须是非负有限数字。");
+    }
+    compiled.maxDuration = obj.maxDuration;
+  }
+  if (obj.minPitch !== undefined) {
+    if (typeof obj.minPitch !== "number" && typeof obj.minPitch !== "string") {
+      throw new BridgeError("INVALID_ARGS", "where.minPitch 必须是 MIDI 整数或音名（如 C4）。");
+    }
+    compiled.minPitch = parsePitchInput(obj.minPitch, "where.minPitch");
+  }
+  if (obj.maxPitch !== undefined) {
+    if (typeof obj.maxPitch !== "number" && typeof obj.maxPitch !== "string") {
+      throw new BridgeError("INVALID_ARGS", "where.maxPitch 必须是 MIDI 整数或音名（如 G5）。");
+    }
+    compiled.maxPitch = parsePitchInput(obj.maxPitch, "where.maxPitch");
+  }
+  if (obj.lyricIn !== undefined) {
+    if (!Array.isArray(obj.lyricIn) || !obj.lyricIn.every((x) => typeof x === "string")) {
+      throw new BridgeError("INVALID_ARGS", "where.lyricIn 必须是字符串数组。");
+    }
+    compiled.lyricIn = new Set(obj.lyricIn);
+  }
+  if (obj.lyricNotIn !== undefined) {
+    if (!Array.isArray(obj.lyricNotIn) || !obj.lyricNotIn.every((x) => typeof x === "string")) {
+      throw new BridgeError("INVALID_ARGS", "where.lyricNotIn 必须是字符串数组。");
+    }
+    compiled.lyricNotIn = new Set(obj.lyricNotIn);
+  }
+  if (obj.lyricPattern !== undefined) {
+    if (typeof obj.lyricPattern !== "string" || obj.lyricPattern.length === 0 || obj.lyricPattern.length > 128) {
+      throw new BridgeError("INVALID_ARGS", "where.lyricPattern 必须为 1..128 字符的正则表达式字符串。");
+    }
+    try {
+      compiled.lyricRegex = new RegExp(obj.lyricPattern);
+    } catch (err) {
+      throw new BridgeError("INVALID_ARGS", `where.lyricPattern 正则无效: ${(err as Error).message}`);
+    }
+  }
+  if (obj.langID !== undefined) {
+    if (typeof obj.langID !== "number" || !Number.isInteger(obj.langID)) {
+      throw new BridgeError("INVALID_ARGS", "where.langID 必须是整数。");
+    }
+    compiled.langID = obj.langID;
+  }
+  if (obj.isProtected !== undefined) {
+    if (typeof obj.isProtected !== "boolean") {
+      throw new BridgeError("INVALID_ARGS", "where.isProtected 必须是布尔值。");
+    }
+    compiled.isProtected = obj.isProtected;
+  }
+  if (obj.isAiVibratoEnabled !== undefined) {
+    if (typeof obj.isAiVibratoEnabled !== "boolean") {
+      throw new BridgeError("INVALID_ARGS", "where.isAiVibratoEnabled 必须是布尔值。");
+    }
+    compiled.isAiVibratoEnabled = obj.isAiVibratoEnabled;
+  }
+  if (obj.aiExp !== undefined) {
+    if (!obj.aiExp || typeof obj.aiExp !== "object" || Array.isArray(obj.aiExp)) {
+      throw new BridgeError("INVALID_ARGS", "where.aiExp 必须是 { <aiExpKey>: { min?, max?, eq? } } 对象。");
+    }
+    const rules: Array<{ key: AiExpFieldKey; min?: number; max?: number; eq?: number }> = [];
+    for (const [k, rawPred] of Object.entries(obj.aiExp as Record<string, unknown>)) {
+      if (!AI_EXP_KEY_SET.has(k)) {
+        throw new BridgeError("INVALID_ARGS", `where.aiExp 包含未知参数键: ${k}`, {
+          details: { availableKeys: [...AI_EXP_KEYS] },
+        });
+      }
+      if (!rawPred || typeof rawPred !== "object" || Array.isArray(rawPred)) {
+        throw new BridgeError("INVALID_ARGS", `where.aiExp.${k} 必须是包含 min / max / eq 的对象。`);
+      }
+      const p = rawPred as Record<string, unknown>;
+      const rule: { key: AiExpFieldKey; min?: number; max?: number; eq?: number } = {
+        key: k as AiExpFieldKey,
+      };
+      if (p.min !== undefined) {
+        if (typeof p.min !== "number" || !Number.isFinite(p.min)) {
+          throw new BridgeError("INVALID_ARGS", `where.aiExp.${k}.min 必须是数字。`);
+        }
+        rule.min = p.min;
+      }
+      if (p.max !== undefined) {
+        if (typeof p.max !== "number" || !Number.isFinite(p.max)) {
+          throw new BridgeError("INVALID_ARGS", `where.aiExp.${k}.max 必须是数字。`);
+        }
+        rule.max = p.max;
+      }
+      if (p.eq !== undefined) {
+        if (typeof p.eq !== "number" || !Number.isFinite(p.eq)) {
+          throw new BridgeError("INVALID_ARGS", `where.aiExp.${k}.eq 必须是数字。`);
+        }
+        rule.eq = p.eq;
+      }
+      rules.push(rule);
+    }
+    if (rules.length > 0) compiled.aiExp = rules;
+  }
+
+  return compiled;
+}
+
+export function matchesNoteFilter(note: VprNote, filter: CompiledNoteFilter): boolean {
+  if (filter.minDuration !== undefined && note.duration < filter.minDuration) return false;
+  if (filter.maxDuration !== undefined && note.duration > filter.maxDuration) return false;
+  if (filter.minPitch !== undefined && note.number < filter.minPitch) return false;
+  if (filter.maxPitch !== undefined && note.number > filter.maxPitch) return false;
+  if (filter.lyricIn && !filter.lyricIn.has(note.lyric)) return false;
+  if (filter.lyricNotIn && filter.lyricNotIn.has(note.lyric)) return false;
+  if (filter.lyricRegex && !filter.lyricRegex.test(note.lyric)) return false;
+  if (filter.langID !== undefined && (note.langID ?? 0) !== filter.langID) return false;
+  if (filter.isProtected !== undefined && Boolean(note.isProtected) !== filter.isProtected) return false;
+  if (
+    filter.isAiVibratoEnabled !== undefined &&
+    Boolean(note.isAiVibratoEnabled) !== filter.isAiVibratoEnabled
+  ) {
+    return false;
+  }
+  if (filter.aiExp) {
+    for (const rule of filter.aiExp) {
+      const rawVal = note.aiExp?.[rule.key];
+      const val = typeof rawVal === "number" ? rawVal : 0.5;
+      if (rule.min !== undefined && val < rule.min) return false;
+      if (rule.max !== undefined && val > rule.max) return false;
+      if (rule.eq !== undefined && Math.abs(val - rule.eq) > 1e-6) return false;
+    }
+  }
+  return true;
 }
 
 export interface TuneAiExpressionOptions {

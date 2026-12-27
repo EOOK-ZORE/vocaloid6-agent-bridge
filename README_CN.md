@@ -42,8 +42,10 @@
 | **完整 MCP** | `node dist/src/index.js` | 6 个聚合工具 | 需要工具列表里按职责区分工具的客户端 |
 
 - 两种 MCP 模式与 CLI 默认返回**紧凑 JSON**（比缩进格式省约 30% 字符）；需要美化时设 `V6MCP_PRETTY_JSON=1` 或 CLI 加 `--pretty`。
-- CLI 每次调用是独立进程，`writeIntent` 指纹会落盘到 `.v6-bridge/contexts.json`（默认 12 小时有效，`V6MCP_CONTEXT_TTL_MINUTES` 可调）；写前仍会重算 `.vpr` 的 SHA-256，防覆写保护不变。
+- 默认状态目录位于稳定的用户级目录（Windows 为 `%LOCALAPPDATA%\vocaloid6-agent-bridge`，其他平台为 `~/.v6-bridge`，可用 `V6MCP_STATE_DIR` 覆盖），在任意歌曲工程目录下执行全局命令 `vocaloid6-agent-bridge` 均可共享凭证、声库缓存与快照，且不污染音乐工程文件夹。
+- CLI 每次调用是独立进程，`writeIntent` 指纹落盘到 `stateDir/contexts.json`（默认 12 小时有效，`V6MCP_CONTEXT_TTL_MINUTES` 可调）；写前使用流式 SHA-256 核对磁盘 `.vpr`，并在原子替换前二次复核，防覆写保护不变。
 - 如需混用（MCP 取指纹、CLI 写入），给 MCP 进程设 `V6MCP_PERSIST_CONTEXTS=1` 并保证两边 `V6MCP_STATE_DIR` 一致。
+- 服务端直接支持 **`noteFields` 音符内部字段投影**、`tune_ai_expression` **`where` 条件批量调教 + `dryRun` 命中预览**，以及写前后 **`diff.fieldChanges` / `byPart` / `nonTargetFieldChanges` 差异核对**，纯 MCP 与 CLI 均可避免反复全量传输音符。
 
 ## 工作原理
 
@@ -104,30 +106,30 @@ npm run doctor      # 自检本机 VOCALOID6、声库与 MCP 客户端挂载配�
 npm start           # 启动 MCP stdio 服务
 ```
 
-轻量 CLI 子命令（`npm run build` 后可用，均支持 `--json`）：
+快捷命令（面向人类排查与日常操作，均支持 `--json`；执行 `npm run build && npm link` 后可在任意目录直接运行 `vocaloid6-agent-bridge`）：
 
 ```powershell
-node dist/src/index.js doctor                     # 环境、声库与 MCP 客户端配置自检
-node dist/src/index.js inspect song.vpr           # 快速查看 .vpr 工程或 .svp/.mid/.musicxml/.vsqx 曲谱摘要
-node dist/src/index.js preflight song.vpr         # 静态工程体检（支持 --min-pitch / --max-pitch / --strict）
-node dist/src/index.js open song.vpr              # 状态与窗口标题感知唤起 VOCALOID6 或输出 Revert/Open 指引
+vocaloid6-agent-bridge doctor [--clean-locks]     # 环境、声库、锁状态与 MCP 客户端配置自检
+vocaloid6-agent-bridge inspect song.vpr           # 快速查看 .vpr 工程或 .svp/.mid/.musicxml/.vsqx 曲谱摘要
+vocaloid6-agent-bridge preflight song.vpr         # 静态工程体检（支持 --min-pitch / --max-pitch / --strict）
+vocaloid6-agent-bridge open song.vpr              # 状态与窗口标题感知唤起 VOCALOID6 或输出 Revert/Open 指引
 ```
 
-Agent CLI（与 MCP 等价的读写入口，输出 JSON，退出码 0/1）：
+Agent CLI（面向 Agent 的统一六动词 JSON 接口，与 MCP 共享同一套守卫，退出码 0/1）：
 
 ```powershell
-# 1. 读取切片并签发写指纹；完整结果写入文件，终端只打印紧凑摘要（含 contextId）
-node dist/src/index.js query track_notes --project song.vpr --set trackIndex=0 --write --out tmp/notes.json
-# 2. 用脚本在本地生成 ops.json 后一次性原子写入
-node dist/src/index.js command batch --project song.vpr --context <contextId> --args-file ops.json
+# 1. 按字段投影读取切片并签发写指纹（或用 --out 将全量结果写到新文件、终端仅打印紧凑摘要）
+vocaloid6-agent-bridge query track_notes --project song.vpr --set trackIndex=0 --set 'noteFields=["noteIndex","pos","duration","lyric","aiExp.vibratoFollowingDepth"]' --write
+# 2. 一次性原子批处理写入（支持 where 条件筛选、dryRun 预览与 expectedChangedFields 非目标改动核对）
+vocaloid6-agent-bridge command batch --project song.vpr --context <contextId> --args-file ops.json --summary
 # 3. 体检与热重载指引
-node dist/src/index.js review preflight --project song.vpr
-node dist/src/index.js editor open_or_reload --project song.vpr
+vocaloid6-agent-bridge review preflight --project song.vpr --summary
+vocaloid6-agent-bridge editor open_or_reload --project song.vpr
 ```
 
-用 `describe --list` 查看动作名，`describe edit_notes --brief` 查看参数名，省略标志可获取详细说明。`--summary` 只返回顶层摘要，保留警告和写入凭证。`--out` 仅新建状态目录外的 JSON 文件，已有文件会在操作前被拒绝。若操作成功但保存结果失败，标准输出会包含完整结果和警告，请勿重复写入。
+用 `describe --list` 查看动作名，`describe edit_notes --brief` 查看参数名，省略标志可获取详细说明。`--summary` 返回紧凑摘要，保留写入凭证、`diff` 字段统计、体检计数与警告。`--out` 仅新建状态目录外的 `.json` 文件，已有文件会在操作前被拒绝且命令失败不留空目录。若操作成功但保存结果失败，标准输出会包含完整结果和警告，请勿重复写入。
 
-同一工程的写操作互斥。收到 `BRIDGE_BUSY` 后等待并重新查询。进程崩溃可能留下工程旁的 `.v6-bridge.lock` 或状态目录内的 `contexts.json.lock`，确认对应 PID 已退出且无人写入后再清理。外部编辑器不遵守此锁，操作期间请勿同时保存。
+同一工程的写操作互斥，锁文件集中存放在 `stateDir/locks/`（不污染用户工程目录）并记录持有进程 PID/动作元数据。绝不按超时强抢活锁；仅在确认本机持有 PID 已退出时自动两步安全回收，也可通过 `vocaloid6-agent-bridge doctor --clean-locks` 巡检并清理残留死锁。外部编辑器不遵守此锁，操作期间请勿同时保存。
 
 > Windows PowerShell 5.1 调用外部程序时会吞掉内联 JSON 的双引号，参数请用 `--args-file` / `--args -`（stdin）/ `--set key=value`。
 

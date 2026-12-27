@@ -42,8 +42,10 @@ All three modes share one dispatch layer (`src/tools/dispatch.ts`), so optimisti
 | **Full MCP** | `node dist/src/index.js` | 6 aggregated tools | Clients that benefit from per-responsibility tool listings |
 
 - Both MCP profiles and the CLI return **compact JSON** by default (~30% fewer characters than indented output); set `V6MCP_PRETTY_JSON=1` or pass `--pretty` to indent.
-- Each CLI call is a separate process, so `writeIntent` contexts are persisted to `.v6-bridge/contexts.json` (12h TTL, configurable via `V6MCP_CONTEXT_TTL_MINUTES`). The `.vpr` SHA-256 is still re-verified before every write, so overwrite protection is unchanged.
+- The default state directory lives at a stable user-level location (`%LOCALAPPDATA%\vocaloid6-agent-bridge` on Windows, `~/.v6-bridge` elsewhere; override with `V6MCP_STATE_DIR`), so running the global `vocaloid6-agent-bridge` command from any song directory shares contexts, voicebank caches, locks, and snapshots without cluttering project folders.
+- Each CLI call is a separate process, so `writeIntent` contexts are persisted to `stateDir/contexts.json` (12h TTL, configurable via `V6MCP_CONTEXT_TTL_MINUTES`). Writes verify `.vpr` integrity via streaming SHA-256 and re-verify before atomic replacement.
 - To mix modes (context from MCP, write via CLI), set `V6MCP_PERSIST_CONTEXTS=1` on the MCP process and share the same `V6MCP_STATE_DIR`.
+- Both MCP and CLI benefit from server-side **`noteFields` projection**, conditional **`tune_ai_expression` (`where` + `dryRun`)**, and structured post-write **`diff.fieldChanges` / `byPart` / `nonTargetFieldChanges`** verification.
 
 ## How It Works
 
@@ -104,30 +106,30 @@ npm run doctor      # Inspect local VOCALOID6, voicebanks & MCP host config regi
 npm start           # Start MCP stdio server
 ```
 
-Lightweight CLI subcommands (available after `npm run build`, all supporting `--json`):
+Shortcuts for humans (all supporting `--json`; run `npm run build && npm link` once to invoke `vocaloid6-agent-bridge` from any folder):
 
 ```powershell
-node dist/src/index.js doctor                     # Environment, voicebanks & MCP host config self-check
-node dist/src/index.js inspect song.vpr           # Inspect .vpr overview or .svp/.mid/.musicxml/.vsqx scores
-node dist/src/index.js preflight song.vpr         # Run static project preflight (--min-pitch / --max-pitch / --strict)
-node dist/src/index.js open song.vpr              # Window-title-aware VOCALOID6 launch or Revert/Open guidance
+vocaloid6-agent-bridge doctor [--clean-locks]     # Environment, voicebanks, locks & MCP host config check
+vocaloid6-agent-bridge inspect song.vpr           # Inspect .vpr overview or .svp/.mid/.musicxml/.vsqx scores
+vocaloid6-agent-bridge preflight song.vpr         # Run static project preflight (--min-pitch / --max-pitch / --strict)
+vocaloid6-agent-bridge open song.vpr              # Window-title-aware VOCALOID6 launch or Revert/Open guidance
 ```
 
-Agent CLI (MCP-equivalent read/write surface, JSON output, exit code 0/1):
+Agent CLI (six-verb JSON interface sharing the same guards as MCP, exit code 0/1):
 
 ```powershell
-# 1. Read a slice and issue a write context; full result goes to a file, stdout shows a compact summary (incl. contextId)
-node dist/src/index.js query track_notes --project song.vpr --set trackIndex=0 --write --out tmp/notes.json
-# 2. Generate ops.json locally with a script, then apply atomically
-node dist/src/index.js command batch --project song.vpr --context <contextId> --args-file ops.json
+# 1. Read projected note fields and issue a write context (or use --out to write full JSON outside bridge state)
+vocaloid6-agent-bridge query track_notes --project song.vpr --set trackIndex=0 --set 'noteFields=["noteIndex","pos","duration","lyric","aiExp.vibratoFollowingDepth"]' --write
+# 2. Apply atomic batch mutations (supports where filters, dryRun preview & expectedChangedFields verification)
+vocaloid6-agent-bridge command batch --project song.vpr --context <contextId> --args-file ops.json --summary
 # 3. Preflight and reload guidance
-node dist/src/index.js review preflight --project song.vpr
-node dist/src/index.js editor open_or_reload --project song.vpr
+vocaloid6-agent-bridge review preflight --project song.vpr --summary
+vocaloid6-agent-bridge editor open_or_reload --project song.vpr
 ```
 
-Use `describe --list` for action names, `describe edit_notes --brief` for argument names, or omit the flag for full details. `--summary` returns a top-level summary with warnings and context IDs. `--out` only creates new JSON files outside bridge state. If saving the result fails after success, stdout includes the full result and a warning. Do not repeat the mutation.
+Use `describe --list` for action names, `describe edit_notes --brief` for argument names, or omit the flag for full details. `--summary` returns a compact summary preserving context IDs, `diff` field counts, preflight counts, and warnings. `--out` only creates new JSON files outside bridge state (deferring directory creation until success). If saving the result fails after a committed write, stdout includes the full result and a warning—do not repeat the mutation.
 
-On `BRIDGE_BUSY`, wait and query again. After a crash, remove a project’s adjacent `.v6-bridge.lock` or the state directory’s `contexts.json.lock` only after verifying its PID has exited and no writer is active. Avoid saving in the editor during a write, since external editors do not honor bridge locks.
+Project writes are mutually exclusive via centralized metadata locks under `stateDir/locks/` (leaving song folders clean). Live locks are never stolen by age; locks left behind by confirmed-dead local PIDs are safely auto-reclaimed via atomic rename-then-unlink, and `vocaloid6-agent-bridge doctor --clean-locks` can inspect and clean stale locks on demand. Avoid saving in the editor during a write, since external editors do not honor bridge locks.
 
 > Windows PowerShell 5.1 strips double quotes from inline JSON passed to native programs; prefer `--args-file`, `--args -` (stdin), or `--set key=value`.
 

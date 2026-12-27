@@ -8,7 +8,7 @@
    - 修改已有 `.vpr` 前，先确认用户已在 VOCALOID6 按 `Ctrl+S` 保存最新进度；
    - 必须先调用 `v6_query(..., contextMode="writeIntent")` 获取绑定磁盘 SHA-256 的 `contextId`；
    - 写入成功后，调用 `v6_editor(operation="open_or_reload")` 结合 Windows 窗口标题感知判断：若 V6 已打开目标工程，提示执行 **`File → Revert`**（推荐绑定 `FileRevertCommand` 快捷键）1 秒热重载试听；若 V6 打开的是其他工程或空白工程，明确提示执行 **`File → Open`** 打开目标工程（避免误重载旧工程）。
-   - 环境排查或脚本化体检可直接使用轻量 CLI：`doctor`（含 MCP 宿主挂载配置校验）、`inspect <file>`、`preflight <file.vpr>`、`open <file.vpr>`。
+   - 环境排查或脚本化体检可直接使用面向人类的快捷 CLI：`doctor`（含 MCP 宿主挂载配置与锁巡检，支持 `--clean-locks`）、`inspect <file>`、`preflight <file.vpr>`、`open <file.vpr>`。
 2. **禁止空 `phoneme`（零静默丢音符红线）**：
    - `note.phoneme` 严禁为空串 `""`、`null` 或省略；
    - 常规发声一律写非空占位 `"a"` 且 `isProtected: false`，交给 V6 原生 `G2PAManager_*` 重算精准 X-SAMPA；
@@ -16,8 +16,9 @@
 3. **音频轨安全边界与 AI 轨克制调教原则**：
    - `type: 0` = 经典轨、`type: 1` = 音频轨（禁止写入人声音符/声库参数；支持 `add_audio_track` / `remove_audio_track` / `set_track_mix` 安全导入伴奏与调音）、`type: 2` = VOCALOID:AI 轨；
    - 对 AI 轨优先使用低介入度的 `set_style`、`tune_ai_expression`（支持 `partIndex="all"` 跨多段）、`VoiceColor(S5*)`、`Breath`、`Take`，避免硬灌高密度手工弯音破坏神经网络自然发声。
-4. **单次修改前必读切片、大工程必用有界查询**：
-   - 使用 `v6_query(action="track_notes", barStart=..., barEnd=..., dense=true)` 分段读取，防止撑爆上下文；
+4. **单次修改前必读切片、大工程必用有界查询与服务端裁剪**：
+   - 使用 `v6_query(action="track_notes", barStart=..., barEnd=..., noteFields=["noteIndex","pos","duration","lyric","aiExp.vibratoFollowingDepth"])` 或 `dense=true` 分段按字段读取，防止撑爆上下文；
+   - 按规则批量调教 AI 表现力时优先使用 `tune_ai_expression` 的 `where` 条件过滤 + `dryRun: true` 预览命中与 `diff.fieldChanges`，确认后去掉 `dryRun` 直接落盘，并可配合 `expectedChangedFields` 在服务端核对零误伤；
    - 不确定参数结构时调用 `v6_describe(action="<name>")` 按需查看精确 Schema。
 
 ## 2. VOCALOID6 快捷键推荐配置（1 秒热重载）

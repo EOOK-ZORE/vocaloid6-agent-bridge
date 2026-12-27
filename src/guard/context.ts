@@ -1,4 +1,3 @@
-import { acquireLock } from "./lock.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,14 +7,14 @@ import {
   type ContextTokenPayload,
 } from "../types/protocol.js";
 import { computeFileSha256 } from "../vpr/archive.js";
+import { acquireLock } from "./lock.js";
 
 /**
  * 乐观锁状态指纹管理器：
  * - readOnly 模式签发的 contextId 不可用于授权写入
  * - writeIntent 模式签发的 contextId 绑定磁盘文件的 SHA-256
- * - 写入前强制重算磁盘当前 SHA-256；一旦用户在 V6 中保存了新改动，立即 Fail-Closed 拦截
+ * - 写入前强制核对磁盘当前 SHA-256；一旦用户在 V6 中保存了新改动，立即 Fail-Closed 拦截
  * - 可选 persistPath：把 writeIntent 指纹落盘，使 CLI 等多进程调用也能跨进程使用 contextId
- *   （落盘只解决“跨进程找得到令牌”，写前 SHA-256 重算校验不变，因此不会削弱防覆写保护）
  */
 export interface ContextGuardOptions {
   /** 指纹持久化 JSON 文件路径；省略则仅保存在进程内存（MCP 长驻进程默认行为） */
@@ -30,6 +29,30 @@ interface PersistedContextFile {
 }
 
 export const DEFAULT_PERSISTED_CONTEXT_TTL_MS = 12 * 60 * 60 * 1000;
+
+const TRANSIENT_FS_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withWindowsRetrySync<T>(fn: () => T, maxAttempts = 5): T {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code && TRANSIENT_FS_CODES.has(code) && attempt + 1 < maxAttempts) {
+        sleepSync(15 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
 
 export class ContextGuard {
   private readonly tokens = new Map<string, ContextTokenPayload>();
@@ -56,8 +79,9 @@ export class ContextGuard {
 
   private readPersisted(): ContextTokenPayload[] {
     if (!this.persistPath) return [];
+    const target = this.persistPath;
     try {
-      const raw = fs.readFileSync(this.persistPath, "utf8");
+      const raw = withWindowsRetrySync(() => fs.readFileSync(target, "utf8"));
       const parsed = JSON.parse(raw) as Partial<PersistedContextFile>;
       if (!parsed || !Array.isArray(parsed.tokens)) return [];
       const now = Date.now();
@@ -79,17 +103,30 @@ export class ContextGuard {
 
   private writePersisted(tokens: ContextTokenPayload[]): void {
     if (!this.persistPath) return;
+    const target = this.persistPath;
     const trimmed = tokens.slice(-this.maxTokens);
     const payload: PersistedContextFile = { version: 1, tokens: trimmed };
-    fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
-    const tmp = `${this.persistPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
-    fs.renameSync(tmp, this.persistPath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(payload), "utf8");
+      withWindowsRetrySync(() => fs.renameSync(tmp, target));
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // 忽略临时文件清理异常
+      }
+      throw err;
+    }
   }
 
   private updatePersisted(change: (tokens: ContextTokenPayload[]) => ContextTokenPayload[]): void {
     if (!this.persistPath) return;
-    const release = acquireLock(`${this.persistPath}.lock`, 1000);
+    const release = acquireLock(`${this.persistPath}.lock`, {
+      waitMs: 1000,
+      metadata: { action: "contexts_update" },
+    });
     try {
       this.writePersisted(change(this.readPersisted()));
     } finally {
@@ -127,7 +164,7 @@ export class ContextGuard {
     };
 
     if (this.persistPath && payload.mode === "writeIntent") {
-      this.updatePersisted(tokens => [...tokens, payload]);
+      this.updatePersisted((tokens) => [...tokens, payload]);
       return payload;
     }
     this.tokens.set(contextId, payload);
@@ -141,12 +178,12 @@ export class ContextGuard {
   }
 
   /**
-   * 写入前校验 contextId 的合法性、写意图权限以及磁盘文件 SHA-256 一致性。
+   * 仅校验 contextId 的合法性、写意图权限与目标路径一致性（不读取大体积 .vpr 文件）。
    */
-  async verifyWriteContext(
+  verifyWriteContextToken(
     contextId: string | undefined,
     projectPath: string,
-  ): Promise<ContextTokenPayload> {
+  ): ContextTokenPayload {
     if (!contextId) {
       throw new BridgeError(
         "CONTEXT_REQUIRED",
@@ -207,13 +244,32 @@ export class ContextGuard {
       );
     }
 
+    return token;
+  }
+
+  /**
+   * 写入前校验 contextId 的合法性、写意图权限以及磁盘文件 SHA-256 一致性。
+   * 支持传入已读取好的 precomputedSha256 以避免对大工程重复整盘读取。
+   */
+  async verifyWriteContext(
+    contextId: string | undefined,
+    projectPath: string,
+    precomputedSha256?: string,
+  ): Promise<ContextTokenPayload> {
+    const token = this.verifyWriteContextToken(contextId, projectPath);
+    const absPath = path.resolve(projectPath);
+
     let currentSha256: string;
-    try {
-      currentSha256 = await computeFileSha256(absPath);
-    } catch {
-      throw new BridgeError("PROJECT_NOT_FOUND", `目标工程文件不存在: ${absPath}`, {
-        details: { projectPath: absPath },
-      });
+    if (precomputedSha256 !== undefined) {
+      currentSha256 = precomputedSha256;
+    } else {
+      try {
+        currentSha256 = await computeFileSha256(absPath);
+      } catch {
+        throw new BridgeError("PROJECT_NOT_FOUND", `目标工程文件不存在: ${absPath}`, {
+          details: { projectPath: absPath },
+        });
+      }
     }
 
     if (currentSha256 !== token.fileSha256) {
@@ -240,6 +296,6 @@ export class ContextGuard {
    */
   consumeContext(contextId: string): void {
     this.tokens.delete(contextId);
-    this.updatePersisted(tokens => tokens.filter(t => t.contextId !== contextId));
+    this.updatePersisted((tokens) => tokens.filter((t) => t.contextId !== contextId));
   }
 }
