@@ -1,6 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 
+export type AudioZipCompressionMode = "STORE" | "DEFLATE_FAST";
+
 export interface BridgeConfig {
   /** 本地运行时状态目录（默认项目工作目录下 .v6-bridge 或由 V6MCP_STATE_DIR 指定） */
   stateDir: string;
@@ -20,6 +22,10 @@ export interface BridgeConfig {
   externalComposerToken?: string;
   /** 单工程保留的最大本地快照数量 */
   maxSnapshotsPerProject: number;
+  /** VPR 打包时 Project/Audio/* 音频条目的 ZIP 压缩策略（默认 STORE 零重压缩开销） */
+  audioZipCompression: AudioZipCompressionMode;
+  /** 触发轻量 JSON 分层快照的附属音频体积阈值（字节，默认 64 KiB） */
+  tieredSnapshotThresholdBytes: number;
 }
 
 export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
@@ -39,12 +45,27 @@ export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
   const parsedMax = Number.parseInt(process.env.V6MCP_MAX_SNAPSHOTS || "30", 10);
   const maxSnapshotsPerProject = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 30;
 
+  const rawZipMode = (process.env.V6MCP_AUDIO_ZIP_COMPRESSION || "STORE").trim().toUpperCase();
+  const audioZipCompression: AudioZipCompressionMode =
+    rawZipMode === "DEFLATE_FAST" || rawZipMode === "DEFLATE" ? "DEFLATE_FAST" : "STORE";
+
+  const parsedTierThreshold = Number.parseInt(
+    process.env.V6MCP_TIERED_SNAPSHOT_BYTES || String(64 * 1024),
+    10,
+  );
+  const tieredSnapshotThresholdBytes =
+    Number.isFinite(parsedTierThreshold) && parsedTierThreshold >= 0
+      ? parsedTierThreshold
+      : 64 * 1024;
+
   const config: BridgeConfig = {
     stateDir,
     snapshotsDir,
     voicebankCachePath,
     watchDir,
     maxSnapshotsPerProject,
+    audioZipCompression,
+    tieredSnapshotThresholdBytes,
   };
 
   if (process.env.V6MCP_EDITOR_EXE) {

@@ -7,13 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (v1.1+)
-- Audio track (`type: 1`) import/management with automatic 32-bit float → 16-bit PCM anti-clipping conversion and track mixer controls (`volume`, `panpot`, `mute`, `solo`)
-- Native Synthesizer V (`.svp`) score importer preserving note groups as named VPR parts and common phoneme overrides
-- Multi-part structural operations (`create_part`, `split_part`, `set_style`, `transpose`) and cross-part routing (`partIndex: "all"`)
-- JSON-only delta snapshots for audio-heavy `.vpr` projects, faster ZIP audio packaging, and atomic `batch` mutations
-- Template scanner extension for caching voicebank Style preset GUIDs (`styleName` / `stylePresetID`)
-- Window-title-aware `v6_editor` reload guidance on Windows
+### Added (v1.1 P0 — Complete Cover & Multi-Part Production Loop)
+- **Audio Track Management (`src/vpr/audio-track.ts`)**: Added `add_audio_track`, `remove_audio_track`, and `set_track_mix` actions supporting 16/24/32-bit PCM & 32-bit IEEE Float WAV conversion to native 16-bit PCM with automatic peak anti-clipping, linear resampling, millisecond `region.end` calculation, orphan `Project/Audio/*.wav` pruning, and faster WAV ZIP packing (`DEFLATE level 1`).
+- **Native Synthesizer V (`.svp`) Importer (`src/score/svp.ts`)**: Added zero-dependency `.svp` parser to `inspect_score` and `import_score`, preserving multi-section note groups as non-overlapping named VPR parts, mapping safe Japanese phoneme overrides (`w a`, `o`, `M`, `N\`, `Sil`), and optionally importing linked instrumental/reference audio tracks with anti-clipping protection. Fixed default `import_score` handling of `"-"` extensions and Japanese sokuon `"っ"` (`Sil`).
+- **Structural Commands & Multi-Part Routing (`src/vpr/structure.ts`)**: Added `add_track`, `delete_track`, `create_part`, `rename_part`, `split_part`, `delete_part`, `set_style`, and `transpose`; upgraded `tune_ai_expression`, `set_midi_effects`, `generate_harmony`, and `score_audio_align` to support `partIndex: "all"` and automatic cross-part bar routing.
+
+### Added (v1.1 P1 — Large-Project Performance, Batch Transactions & Tuning Precision)
+- **Tiered Snapshots, Audio ZIP Policy & Atomic `batch` (`src/guard/snapshot.ts`, `src/vpr/archive.ts`, `src/tools/command.ts`)**: Upgraded `SnapshotStore` to automatically write lightweight `json_delta` sequence snapshots + SHA-256 audio manifests for audio-heavy `.vpr` projects, deduplicating removed/changed audio into content-addressed `blobs/` with automatic GC on eviction; defaulted audio ZIP entries to `STORE` (configurable via `V6MCP_AUDIO_ZIP_COMPRESSION=DEFLATE_FAST`) and eliminated redundant double-packing; added the `batch` composite transaction command to execute up to 50 guarded mutations atomically under one `contextId`.
+- **Template Directory Scanner & Style Preset Dictionary (`src/voicebanks/registry.ts`, `src/vpr/structure.ts`, `src/tools/status.ts`)**: Extended `import_template_voicebanks` to scan a single `.vpr` or recursively scan a project directory, collecting and caching `styleName / stylePresetID / midiEffects` alongside voicebank `compID`s; wired cached Style presets across `set_style` (with optional `applyMidiEffects: true`), `add_track`, `create_part`, `import_score`, and `v6_status`.
+- **Japanese Singing Pronunciation Hints & Per-Voicebank Comfort Range Preflight (`src/review/preflight.ts`, `src/voicebanks/registry.ts`)**: Added `info`-level preflight advisories for unlocked Japanese particles (`は`/`へ`) and O-row long-vowel trailing `う` (e.g., `しょう`/`ような`), plus per-voicebank comfort pitch range validation backed by built-in voicebank profiles and the new `configure_voicebank` command.
+
+### Added (v1.1 P2 — Window-Aware Editor Guidance & CLI Diagnostics)
+- **Window-Title-Aware `v6_editor` (`src/editor/vocaloid6.ts`, `src/tools/editor.ts`)**: Added UTF-8 Windows `MainWindowTitle` detection for running `VOCALOID6.exe` processes (with `tasklist.exe` fallback), distinguishing `target_open` (with unsaved `*` warning and `File → Revert` guidance), `other_project_open` / `untitled_open` (`File → Open` guidance to prevent misleading `Revert`), and `unknown`; surfaced `activeWindowTitle` in `v6_status` and `revert_guide`.
+- **MCP Host Registration Self-Check & Lightweight CLI Subcommands (`src/cli.ts`, `src/index.ts`)**: Enhanced `doctor` / `--doctor` to automatically inspect common MCP host config files (Antigravity, Gemini CLI, Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, plus `--config <path>`) for missing/disabled/mismatched registrations; added `preflight <file.vpr>` (with `--strict` exit-code gating), `inspect <file.vpr|score>`, and `open <file.vpr>` CLI subcommands with `--json` output while keeping default zero-arg MCP `stdio` startup unchanged.
 
 ## [1.0.0] - 2026-12-27
 

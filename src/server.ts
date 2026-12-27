@@ -28,7 +28,7 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
   // 1. v6_status
   server.tool(
     "v6_status",
-    "检测本机 VOCALOID6 安装与进程状态、已索引声库（注册表+模板缓存）、当前绑定工作副本、快照与热文件夹状态。",
+    "检测本机 VOCALOID6 安装与进程状态、已索引声库（注册表+模板缓存含舒适音域）、已采集 Style 预设字典、当前绑定工作副本、快照与热文件夹状态。",
     {
       includeUnindexedBuiltins: z
         .boolean()
@@ -78,7 +78,7 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
         .describe(
           "查询动作名：project_overview / track_notes / query_curve / list_snapshots / prepare_lyrics / inspect_score",
         ),
-      args: z.record(z.unknown()).optional().describe("动作参数对象"),
+      args: z.record(z.string(), z.unknown()).optional().describe("动作参数对象"),
       contextMode: z
         .enum(["readOnly", "writeIntent"])
         .optional()
@@ -105,16 +105,16 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
   // 4. v6_command
   server.tool(
     "v6_command",
-    "受乐观锁、phoneme 写入门禁与本地快照保护的原子写入与生成入口（起稿、音符/歌词/声库/aiExp/midiEffects/曲线编辑、模板声库采集、回滚）。",
+    "受乐观锁、phoneme 写入门禁与分层本地快照保护的原子写入与生成入口（含 batch 单上下文原子事务、起稿、音符/歌词/声库/Style/aiExp/midiEffects/曲线/移调、轨道与 Part 结构管理、音频轨导入混音、.svp 等曲谱导入、和声、模板采集、声库音域配置与回滚）。",
     {
       action: z
         .string()
         .min(1)
         .max(100)
         .describe(
-          "命令动作名：create_project / compose_draft / add_notes / edit_notes / delete_notes / set_lyrics / set_voice / set_midi_effects / set_controllers / tune_ai_expression / transform_curve / import_score / export_score / generate_harmony / import_template_voicebanks / rollback",
+          "命令动作名：create_project / compose_draft / batch / add_notes / edit_notes / delete_notes / set_lyrics / set_voice / set_style / set_midi_effects / set_controllers / tune_ai_expression / transform_curve / transpose / import_score / export_score / generate_harmony / add_audio_track / remove_audio_track / set_track_mix / add_track / delete_track / create_part / rename_part / split_part / delete_part / import_template_voicebanks / configure_voicebank / rollback",
         ),
-      args: z.record(z.unknown()).optional().describe("命令参数对象"),
+      args: z.record(z.string(), z.unknown()).optional().describe("命令参数对象"),
       contextId: z
         .string()
         .min(10)
@@ -148,7 +148,7 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
         .enum(["preflight", "wav_basic", "watch_folder", "score_audio_align"])
         .default("preflight")
         .describe("体检模式：preflight / wav_basic / watch_folder / score_audio_align"),
-      args: z.record(z.unknown()).optional().describe("附加参数，如 projectPath / wavPath / trackIndex"),
+      args: z.record(z.string(), z.unknown()).optional().describe("附加参数，如 projectPath / wavPath / trackIndex"),
     },
     async (args) => {
       const reviewParams: Parameters<typeof handleReview>[1] = {
@@ -164,7 +164,7 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
   // 6. v6_editor
   server.tool(
     "v6_editor",
-    "VOCALOID6 宿主辅助：绑定工作工程、状态感知冷启动打开或返回 File → Revert 1 秒热重载指引。",
+    "VOCALOID6 宿主辅助：绑定工作工程、状态与窗口标题双感知冷启动打开，或精准区分目标工程（指引 File → Revert）与其他工程（指引 File → Open）。",
     {
       operation: z
         .enum(["bind_project", "open_or_reload", "revert_guide"])

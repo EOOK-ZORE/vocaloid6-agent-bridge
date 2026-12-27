@@ -9,17 +9,18 @@ description: 通过 vocaloid6-agent-bridge MCP 服务器安全地起稿、微创
 
 ## 1. 铁律与协作礼仪（必须严格遵守）
 
-1. **改前 `Ctrl+S`、改后 `Revert`**：
+1. **改前 `Ctrl+S`、改后窗口感知 `Revert` / `Open`**：
    - 修改已有 `.vpr` 前，先确认用户已在 VOCALOID6 按 `Ctrl+S` 保存最新进度；
    - 必须先调用 `v6_query(..., contextMode="writeIntent")` 获取绑定磁盘 SHA-256 的 `contextId`；
-   - 写入成功后，若 V6 已运行，**绝不**要求重启编辑器，而是提示用户在 V6 中执行 **`File → Revert`**（推荐绑定 `FileRevertCommand` 快捷键）1 秒热重载试听。
+   - 写入成功后，调用 `v6_editor(operation="open_or_reload")` 结合 Windows 窗口标题感知判断：若 V6 已打开目标工程，提示执行 **`File → Revert`**（推荐绑定 `FileRevertCommand` 快捷键）1 秒热重载试听；若 V6 打开的是其他工程或空白工程，明确提示执行 **`File → Open`** 打开目标工程（避免误重载旧工程）。
+   - 环境排查或脚本化体检可直接使用轻量 CLI：`doctor`（含 MCP 宿主挂载配置校验）、`inspect <file>`、`preflight <file.vpr>`、`open <file.vpr>`。
 2. **禁止空 `phoneme`（零静默丢音符红线）**：
    - `note.phoneme` 严禁为空串 `""`、`null` 或省略；
    - 常规发声一律写非空占位 `"a"` 且 `isProtected: false`，交给 V6 原生 `G2PAManager_*` 重算精准 X-SAMPA；
    - 特殊改读音或**英文/中文延音符 `"-"`** 必须显式锁定 `isProtected: true`（延音符写 `phoneme: "-"` 防英文 G2PA 退化为 `'u:'`）。
-3. **音频轨只读与 AI 轨克制调教原则**：
-   - `type: 0` = 经典轨、`type: 1` = 音频轨（只读保护）、`type: 2` = VOCALOID:AI 轨；
-   - 对 AI 轨优先使用低介入度的 `tune_ai_expression`（预设或小幅 `aiExp` 调整）、`VoiceColor(S5*)`、`Breath`、`Take`，避免硬灌高密度手工弯音破坏神经网络自然发声。
+3. **音频轨安全边界与 AI 轨克制调教原则**：
+   - `type: 0` = 经典轨、`type: 1` = 音频轨（禁止写入人声音符/声库参数；支持 `add_audio_track` / `remove_audio_track` / `set_track_mix` 安全导入伴奏与调音）、`type: 2` = VOCALOID:AI 轨；
+   - 对 AI 轨优先使用低介入度的 `set_style`、`tune_ai_expression`（支持 `partIndex="all"` 跨多段）、`VoiceColor(S5*)`、`Breath`、`Take`，避免硬灌高密度手工弯音破坏神经网络自然发声。
 4. **单次修改前必读切片、大工程必用有界查询**：
    - 使用 `v6_query(action="track_notes", barStart=..., barEnd=..., dense=true)` 分段读取，防止撑爆上下文；
    - 不确定参数结构时调用 `v6_describe(action="<name>")` 按需查看精确 Schema。
@@ -40,10 +41,11 @@ description: 通过 vocaloid6-agent-bridge MCP 服务器安全地起稿、微创
 3. `v6_command(action="compose_draft")` 生成 `.vpr` 初稿；
 4. `v6_review(operation="preflight")` 静态体检通过后，调用 `v6_editor(operation="open_or_reload")` 唤起试听。
 
-### B. 接手半成品精修（微创 + 区间曲线 + 和声）
+### B. 接手半成品精修（微创 + `batch` 复合事务 + 区间曲线 + 和声）
 1. `v6_query(action="project_overview", contextMode="writeIntent")` 或 `track_notes` 读取目标小节并获取 `contextId`；
-2. 执行精修动作：`edit_notes` / `set_lyrics` / `tune_ai_expression` / `transform_curve`（`ramp` / `offset` / `smooth` / `clear` 严守区间边界）/ `generate_harmony`；
-3. 每次写入自动保留本地快照；若听感不满意，随时用 `v6_command(action="rollback")` 一键恢复。
+2. 单步精修可调用 `edit_notes` / `set_lyrics` / `tune_ai_expression` / `transform_curve`（`ramp` / `offset` / `smooth` / `clear` 严守区间边界）/ `generate_harmony`；**连续多项调整或大伴奏工程强烈推荐使用 `v6_command(action="batch", args={ operations: [...] })`**，单次 `contextId` 原子完成全部修改（含大音频工程自动启用轻量 `json_delta` 分层快照与 `STORE` 零重压缩）；
+3. 每次写入自动保留本地快照；若听感不满意，随时用 `v6_command(action="rollback")` 一键恢复；
+4. 需要扩充原厂 Style 字典或定制声库舒适音域时，运行 `v6_command(action="import_template_voicebanks")`（支持单 `.vpr` 或整个工程目录）和 `v6_command(action="configure_voicebank")`，随后通过 `v6_review(operation="preflight")` 检出分声库音域越界及日语助词（`は`/`へ`）/オ段长音尾母音（`しょう`/`ような` 的 `う`）软提示。
 
 ### C. 导出干声客观质检闭环
 1. 用户在 VOCALOID6 中手动导出**纯干声 WAV**（单轨无伴奏）至热文件夹 `.v6-bridge/watch`；

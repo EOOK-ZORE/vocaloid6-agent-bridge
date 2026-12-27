@@ -81,12 +81,21 @@ Confirmed on a live **VOCALOID6 `6.12.0.1`** host; all implementation phases mus
 
 ```powershell
 npm install
-npm run check       # Run typecheck, build, and full test suite
+npm run check       # Run typecheck, build, full test suite, smoke & hygiene checks
 npm run typecheck   # Strict TypeScript type-checking
 npm run build       # Compile to dist/
 npm test            # Run Vitest unit & stdio MCP e2e tests
-npm run doctor      # Inspect local VOCALOID6 & registry voicebanks
+npm run doctor      # Inspect local VOCALOID6, voicebanks & MCP host config registrations
 npm start           # Start MCP stdio server
+```
+
+Lightweight CLI subcommands (available after `npm run build`, all supporting `--json`):
+
+```powershell
+node dist/src/index.js doctor                     # Environment, voicebanks & MCP host config self-check
+node dist/src/index.js inspect song.vpr           # Inspect .vpr overview or .svp/.mid/.musicxml/.vsqx scores
+node dist/src/index.js preflight song.vpr         # Run static project preflight (--min-pitch / --max-pitch / --strict)
+node dist/src/index.js open song.vpr              # Window-title-aware VOCALOID6 launch or Revert/Open guidance
 ```
 
 ## Known Limitations
@@ -104,7 +113,8 @@ vocaloid6-agent-bridge/
 │   ├── project-plan.md       Project plan & verified V6.12.0.1 / VPR 6.5.1 baseline (简体中文)
 │   └── vpr-6.5.1-schema.md   Verified VPR 6.5.1 format & guardrails specification
 ├── src/
-│   ├── index.ts              CLI / MCP stdio entry (--doctor supported)
+│   ├── index.ts              CLI / MCP stdio entry
+│   ├── cli.ts                MCP host registration diagnostics & doctor / preflight / inspect / open CLI subcommands
 │   ├── server.ts             McpServer registering the 6 aggregated tools
 │   ├── runtime.ts            Runtime container, active project binding, error formatting
 │   ├── config.ts             Externalized environment & state directory config

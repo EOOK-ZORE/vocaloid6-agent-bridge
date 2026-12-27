@@ -3,8 +3,9 @@ import { getEditorStatus } from "../editor/vocaloid6.js";
 import { listWatchDirWavs } from "../review/preflight.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import type { ToolResult } from "../types/protocol.js";
-import { discoverVoicebanks } from "../voicebanks/registry.js";
+import { discoverVoicebanks, readLocalStylePresets } from "../voicebanks/registry.js";
 import { computeFileSha256 } from "../vpr/archive.js";
+import { listAllStylePresets } from "../vpr/structure.js";
 
 export interface StatusParams {
   includeUnindexedBuiltins?: boolean;
@@ -14,13 +15,16 @@ export async function handleStatus(
   runtime: BridgeRuntime,
   params: StatusParams = {},
 ): Promise<ToolResult<Record<string, unknown>>> {
-  const [editor, voicebanks, watchWavs] = await Promise.all([
+  const [editor, voicebanks, cachedStylePresets, watchWavs] = await Promise.all([
     getEditorStatus(runtime.config.editorExeOverride),
     discoverVoicebanks(runtime.config.voicebankCachePath, {
       includeUnindexedBuiltins: params.includeUnindexedBuiltins ?? true,
     }),
+    readLocalStylePresets(runtime.config.voicebankCachePath),
     listWatchDirWavs(runtime.config.watchDir),
   ]);
+
+  const allStyles = listAllStylePresets(cachedStylePresets);
 
   let activeProject: Record<string, unknown> | null = null;
   if (runtime.activeProjectPath) {
@@ -54,6 +58,8 @@ export async function handleStatus(
       stateDir: runtime.config.stateDir,
       snapshotsDir: runtime.config.snapshotsDir,
       watchDir: runtime.config.watchDir,
+      audioZipCompression: runtime.config.audioZipCompression,
+      tieredSnapshotThresholdBytes: runtime.config.tieredSnapshotThresholdBytes,
     },
     composerProvider: {
       defaultEngine: runtime.config.externalComposerUrl ? "external_http (fallback: builtin)" : "builtin",
@@ -66,6 +72,18 @@ export async function handleStatus(
       total: voicebanks.length,
       usableCount: usableVoicebanks.length,
       items: voicebanks,
+    },
+    stylePresets: {
+      total: allStyles.length,
+      cachedCount: cachedStylePresets.length,
+      items: allStyles.map((s) => ({
+        styleName: s.styleName,
+        stylePresetID: s.stylePresetID,
+        voiceCompID: s.voiceCompID ?? null,
+        voiceName: s.voiceName ?? null,
+        source: s.source,
+        hasMidiEffects: Boolean(s.midiEffects && s.midiEffects.length > 0),
+      })),
     },
     watchFolder: {
       dir: runtime.config.watchDir,

@@ -81,12 +81,21 @@ MCP Host (Claude Code / Codex / Antigravity)
 
 ```powershell
 npm install
-npm run check       # 一键运行类型检查、编译与全套测试
+npm run check       # 一键运行类型检查、编译、全套测试与卫生校验
 npm run typecheck   # TypeScript 严格类型检查
 npm run build       # 编译至 dist/
 npm test            # 运行 Vitest 单元测试与 MCP stdio 端到端回归测试
-npm run doctor      # 自检本机 VOCALOID6 环境与注册表声库
+npm run doctor      # 自检本机 VOCALOID6、声库与 MCP 客户端挂载配置
 npm start           # 启动 MCP stdio 服务
+```
+
+轻量 CLI 子命令（`npm run build` 后可用，均支持 `--json`）：
+
+```powershell
+node dist/src/index.js doctor                     # 环境、声库与 MCP 客户端配置自检
+node dist/src/index.js inspect song.vpr           # 快速查看 .vpr 工程或 .svp/.mid/.musicxml/.vsqx 曲谱摘要
+node dist/src/index.js preflight song.vpr         # 静态工程体检（支持 --min-pitch / --max-pitch / --strict）
+node dist/src/index.js open song.vpr              # 状态与窗口标题感知唤起 VOCALOID6 或输出 Revert/Open 指引
 ```
 
 ## 已知限制
@@ -104,7 +113,8 @@ vocaloid6-agent-bridge/
 │   ├── project-plan.md       项目方案策划书（含 V6.12.0.1 / VPR 6.5.1 实测基线）
 │   └── vpr-6.5.1-schema.md   VPR 6.5.1 格式规范与写入铁律参考
 ├── src/
-│   ├── index.ts              CLI / MCP stdio 入口（支持 --doctor 自检）
+│   ├── index.ts              CLI / MCP stdio 入口
+│   ├── cli.ts                MCP 宿主挂载自检与 doctor / preflight / inspect / open 轻量 CLI 子命令
 │   ├── server.ts             注册 6 个聚合 MCP 工具
 │   ├── runtime.ts            运行时容器、活动工程绑定与统一错误封包
 │   ├── config.ts             环境变量与本地状态目录配置

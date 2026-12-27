@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import JSZip from "jszip";
-import { BridgeError } from "../types/protocol.js";
+import type { AudioZipCompressionMode } from "../config.js";
+import { BridgeError, type SnapshotAssetRef } from "../types/protocol.js";
 import type { VprSequence } from "../types/vpr.js";
 import { VPR_AUDIO_DIR_ENTRY, VPR_SEQUENCE_ENTRY } from "./constants.js";
 import { assertValidPhonemeGate } from "./model.js";
@@ -20,6 +21,62 @@ export interface LoadedVprArchive {
   sequence: VprSequence;
   /** 除 Project/sequence.json 外的全部原始 ZIP 条目（含 Project/Audio/*），写回时原样保留 */
   extraEntries: PreservedZipEntry[];
+}
+
+export interface PackVprOptions {
+  /** 音频条目 ZIP 压缩策略：STORE（默认，零重压缩开销）或 DEFLATE_FAST（level 1） */
+  audioCompression?: AudioZipCompressionMode;
+}
+
+export interface ExtraEntriesManifest {
+  assets: SnapshotAssetRef[];
+  aggregateHash: string;
+  totalBytes: number;
+}
+
+export function isAudioAssetEntryName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    (lower.startsWith(VPR_AUDIO_DIR_ENTRY.toLowerCase()) && !lower.endsWith("/")) ||
+    /\.(wav|flac|mp3|ogg|aif|aiff)$/i.test(lower)
+  );
+}
+
+/**
+ * 计算 extraEntries（含 Project/Audio/*）的确定性内容清单与聚合哈希，用于分层快照判定。
+ */
+export function computeExtraEntriesManifest(extraEntries: PreservedZipEntry[]): ExtraEntriesManifest {
+  const sorted = [...extraEntries].sort((a, b) => a.name.localeCompare(b.name));
+  const assets: SnapshotAssetRef[] = [];
+  let totalBytes = 0;
+
+  for (const item of sorted) {
+    if (item.dir) {
+      assets.push({
+        name: item.name,
+        dir: true,
+        sha256: "",
+        sizeBytes: 0,
+      });
+    } else {
+      const sha256 = computeSha256(item.data);
+      const sizeBytes = item.data.byteLength;
+      totalBytes += sizeBytes;
+      assets.push({
+        name: item.name,
+        dir: false,
+        sha256,
+        sizeBytes,
+      });
+    }
+  }
+
+  const aggregateHash = crypto
+    .createHash("sha256")
+    .update(JSON.stringify(assets))
+    .digest("hex");
+
+  return { assets, aggregateHash, totalBytes };
 }
 
 export function computeSha256(buf: Buffer | Uint8Array): string {
@@ -110,14 +167,18 @@ export async function readVprArchive(filePath: string): Promise<LoadedVprArchive
 
 /**
  * 打包 VprSequence + 保留条目为 .vpr Buffer（内置 phoneme 红线门禁）。
+ * 音频条目（Project/Audio/* 及常见音频扩展名）默认采用 STORE 避免大体积 PCM 重复压缩开销，
+ * 也支持通过 options.audioCompression="DEFLATE_FAST" 切换为 DEFLATE level 1。
  */
 export async function packVprBuffer(
   sequence: VprSequence,
   extraEntries: PreservedZipEntry[] = [],
+  options?: PackVprOptions,
 ): Promise<Buffer> {
   // 写前强制红线门禁：绝不允许空串/null/缺失 phoneme 写入 .vpr
   assertValidPhonemeGate(sequence);
 
+  const audioCompression: AudioZipCompressionMode = options?.audioCompression ?? "STORE";
   const zip = new JSZip();
   let hasAudioDir = false;
 
@@ -130,6 +191,16 @@ export async function packVprBuffer(
     }
     if (item.dir) {
       zip.folder(item.name.replace(/\/+$/, ""));
+    } else if (isAudioAssetEntryName(item.name)) {
+      if (audioCompression === "STORE") {
+        // 大体积音频条目使用 STORE 零压缩，显著提升改盘速度且 100% 符合标准 ZIP / V6 规范
+        zip.file(item.name, item.data, { compression: "STORE" });
+      } else {
+        zip.file(item.name, item.data, {
+          compression: "DEFLATE",
+          compressionOptions: { level: 1 },
+        });
+      }
     } else {
       zip.file(item.name, item.data);
     }
@@ -153,20 +224,19 @@ export async function packVprBuffer(
 }
 
 /**
- * 原子写入 .vpr 文件：先写临时文件 → 回读校验 ZIP 与 JSON → 原子替换目标文件。
+ * 将已打包好的 .vpr Buffer 原子写入磁盘：写临时文件 → 回读校验 ZIP 与 sequence.json → 原子替换目标文件。
+ * 供上层复用预打包 Buffer，避免对含大伴奏的工程执行两次 ZIP 打包。
  */
-export async function writeVprArchiveAtomic(
+export async function writePackedVprAtomic(
   filePath: string,
-  sequence: VprSequence,
-  extraEntries: PreservedZipEntry[] = [],
+  buffer: Buffer,
+  precomputedSha256?: string,
 ): Promise<{ filePath: string; sha256: string; sizeBytes: number }> {
   const absPath = path.resolve(filePath);
   const dir = path.dirname(absPath);
   await fs.mkdir(dir, { recursive: true });
 
-  const buffer = await packVprBuffer(sequence, extraEntries);
-  const sha256 = computeSha256(buffer);
-
+  const sha256 = precomputedSha256 ?? computeSha256(buffer);
   const tmpName = `.${path.basename(absPath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
   const tmpPath = path.join(dir, tmpName);
 
@@ -220,4 +290,17 @@ export async function writeVprArchiveAtomic(
       recoveryHint: "请确认 VOCALOID6 未处于正在保存瞬间或目标目录具备写权限。",
     });
   }
+}
+
+/**
+ * 原子写入 .vpr 文件：打包 → 写临时文件 → 回读校验 ZIP 与 JSON → 原子替换目标文件。
+ */
+export async function writeVprArchiveAtomic(
+  filePath: string,
+  sequence: VprSequence,
+  extraEntries: PreservedZipEntry[] = [],
+  options?: PackVprOptions,
+): Promise<{ filePath: string; sha256: string; sizeBytes: number }> {
+  const buffer = await packVprBuffer(sequence, extraEntries, options);
+  return writePackedVprAtomic(filePath, buffer);
 }

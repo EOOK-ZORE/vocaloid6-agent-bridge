@@ -63,28 +63,28 @@
 
 结合真实业务演练暴露的痛点，整理后续迭代 Backlog（按优先级划分）：
 
-### P0（高优先：打通完整翻唱与多段制作闭环）
+### P0（高优先：打通完整翻唱与多段制作闭环 — ✅ 已交付并验收）
 
-| 编号 | 待完善事项 | 现状痛点 | 计划方案与验收口径 |
-| :---: | :--- | :--- | :--- |
-| **P0-1** | **音频轨导入与轨混音管理** | `type: 1` Audio 轨目前完全只读，无法通过 MCP 添加伴奏或参考干声轨；UVR 分离出的 32-bit float WAV 峰值常超 `0 dBFS`（实测达 `+2.6 dBFS`），直接截断转 16-bit 会爆音 | 新增 `add_audio_track`、`remove_audio_track`、`set_track_mix`（`volume` / `panpot` / `isMuted` / `isSoloMode`）；自动将 32-bit float/24-bit WAV 转为 V6 原生 16-bit 44.1 kHz PCM，内置全曲峰值防削波缩放与毫秒级 `region.end` 计算 |
-| **P0-2** | **`.svp` 原生曲谱导入与 `import_score` 细节补强** | 仅支持 `.mid/.musicxml/.vsqx`；经 MIDI 跨引擎流转会丢失 SynthV 段落分组、自定义音素（如助词 `は → w a`、长音 `う → o`）及伴奏偏移；且 `import_score` 未自动区分日语 `"-"` 与促音 `"っ"` | 在 `src/score/` 新增零依赖 `svp.ts` 解析器，保留段落分组为多个命名 Part、映射常见自定义音素；同时修正 `import_score` 对 `"-"` (`phoneme: "-"`) 与 `"っ"` (`phoneme: "Sil"`) 的默认规则 |
-| **P0-3** | **轨道 / Part / Style / 移调结构级命令** | 缺少 `create_part`、`rename_part`、`split_part`、`set_style`、`transpose`；`tune_ai_expression`、`generate_harmony`、`score_audio_align` 等仅作用于单个 `partIndex`，面对 7 段工程易遗漏或需反复调用 | 补齐 Part/Track 结构管理与一键移调（`transpose`）；支持 `partIndex: "all"` 或按全局小节跨 Part 路由；支持按声库 Style 名称/GUID 切换 `styleName` 与 `stylePresetID` |
+| 编号 | 事项 | 交付状态 | 实现摘要与验收结果 |
+| :---: | :--- | :---: | :--- |
+| **P0-1** | **音频轨导入与轨混音管理** | ✅ 已完成 | 新增 `src/vpr/audio-track.ts` 与 `add_audio_track` / `remove_audio_track` / `set_track_mix`；支持 16/24/32-bit PCM 与 32-bit IEEE Float WAV 自动重采样与全曲峰值防削波转 16-bit PCM、毫秒级 `region.end` 计算、删轨自动清理孤立 `Project/Audio/*.wav` 及 WAV 快速打包 (`DEFLATE level 1`) |
+| **P0-2** | **`.svp` 原生曲谱导入与 `import_score` 细节补强** | ✅ 已完成 | 新增零依赖 `src/score/svp.ts` 原生解析 Synthesizer V `.svp`，`inspect_score` / `import_score` 支持保留段落分组为命名多 Part、安全映射常见自定义音素（如 `は → w a`、`う → o`）、可选同步防削波导入关联伴奏轨；统一补强全格式曲谱对延音 `"-"` 与日语促音 `"っ"` (`Sil`) 的默认规范 |
+| **P0-3** | **轨道 / Part / Style / 移调结构级命令与多 Part 路由** | ✅ 已完成 | 新增 `src/vpr/structure.ts` 与 `add_track` / `delete_track` / `create_part` / `rename_part` / `split_part` / `delete_part` / `set_style` / `transpose`；升级 `tune_ai_expression`、`set_midi_effects`、`generate_harmony`、`score_audio_align` 支持 `partIndex: "all"` 或按小节跨多 Part 自动路由 |
 
-### P1（中优先：大工程性能、多步协作效率与调教精度）
+### P1（中优先：大工程性能、多步协作效率与调教精度 — ✅ 已交付并验收）
 
-| 编号 | 待完善事项 | 现状痛点 | 计划方案与验收口径 |
-| :---: | :--- | :--- | :--- |
-| **P1-1** | **大音频工程分层快照、ZIP 策略与 `batch` 事务** | 带双轨伴奏的 `.vpr` 可达 70+ MB；当前每次微调都会全量复制 `.vpr` 做快照并用 `DEFLATE level 6` 重压缩音频，连续微调 10 次产生 700+ MB 冗余快照且耗时偏长 | 未改动 `Project/Audio/*` 时采用轻量 JSON 快照 + 音频哈希索引；ZIP 打包对音频条目改用 `STORE` 或 `DEFLATE level 1`；新增 `batch` 复合命令，单 `contextId` 原子执行多项变更 |
-| **P1-2** | **模板采集扩展至 Style 预设字典** | 扩展声库原厂 Style（如 `NurseRobot_TT Default / Cute / Whisper / Robot`）的 `stylePresetID` 无法从 Windows 注册表获取 | 扩展 `import_template_voicebanks`，支持扫描单个 `.vpr` 或工程目录，同时采集并缓存声库 `compID` 与 `styleName / stylePresetID / midiEffects` 映射表 |
-| **P1-3** | **日语歌唱发音提示与分声库音域预检** | `preflight` 音域阈值为全局固定 `[C3, C6]`；对日语歌唱高频助词（`は`/`へ`）与长音尾母音（`しょう`/`ような` 的 `う`）缺少软提示 | 增加 `info` 级日语助词/长音排查建议，并在声库缓存中支持按声库配置建议舒适音域 |
+| 编号 | 事项 | 交付状态 | 实现摘要与验收结果 |
+| :---: | :--- | :---: | :--- |
+| **P1-1** | **大音频工程分层快照、ZIP 策略与 `batch` 事务** | ✅ 已完成 | 升级 `src/guard/snapshot.ts` 为双模式分层快照：含音频资产达到阈值（默认 64 KiB）时自动生成轻量 `json_delta` 快照 + 音频 SHA-256 哈希索引与去重 `blobs/`（仅归档被删改音频并在快照淘汰时自动 GC），未改音频零拷贝；`src/vpr/archive.ts` 对音频条目默认改用 `STORE`（支持 `V6MCP_AUDIO_ZIP_COMPRESSION=DEFLATE_FAST` 切换 `DEFLATE level 1`）并消除写前双次打包；`src/tools/command.ts` 抽取共享内存调度器并新增 `batch` 复合命令，支持单 `contextId` 最多 50 步 All-or-Nothing 原子事务 |
+| **P1-2** | **模板采集扩展至 Style 预设字典** | ✅ 已完成 | 扩展 `src/voicebanks/registry.ts` 与 `import_template_voicebanks`，支持扫描单个 `.vpr` 或递归扫描工程目录，同步采集并持久化缓存声库 `compID` 与 Part 级 `styleName / stylePresetID / midiEffects` 映射表；升级 `resolveStylePreset`、`set_style`（支持 `applyMidiEffects: true` 同步套用缓存效果）、`add_track`、`create_part`、`import_score` 与 `v6_status` 全链路共享已采集 Style 字典 |
+| **P1-3** | **日语歌唱发音提示与分声库音域预检** | ✅ 已完成 | 升级 `src/review/preflight.ts` 新增 `info` 级 `ja_pronunciation_particle`（未锁定日语助词 `は`/`へ` 读音排查）与 `ja_pronunciation_long_vowel`（オ段假名紧接 `う` 如 `しょう`/`ような` 长音尾母音排查）；在声库缓存中支持按声库配置建议舒适音域（新增 `configure_voicebank` 命令支持 MIDI/音名写入缓存，并内置常见声库默认参考音域档案），`preflight` 自动按 Part 所属声库执行分声库音域越界校验并输出 `voicebankRangesUsed` |
 
-### P2（体验润色：宿主感知与工程化接入）
+### P2（体验润色：宿主感知与工程化接入 — ✅ 已交付并验收）
 
-| 编号 | 待完善事项 | 现状痛点 | 计划方案与验收口径 |
-| :---: | :--- | :--- | :--- |
-| **P2-1** | **`v6_editor` 窗口标题感知** | 仅检测 `VOCALOID6.exe` 进程存活，若 V6 当前打开的是另一工程，直接提示 `File → Revert` 会造成误导 | 在 Windows 下补充读取 `VOCALOID6.exe` 的 `MainWindowTitle`，区分“已打开目标工程（指引 `Revert`）”与“打开了其他工程（指引 `File → Open`）” |
-| **P2-2** | **MCP 挂载自检与轻量 CLI 子命令** | 用户配置新环境时容易忘记在 MCP 客户端配置文件中注册服务，且目前 CLI 仅内置 `--doctor` | 增强 `--doctor` 输出配置校验提示，并逐步提供 `preflight` / `inspect` / `open` 等轻量 CLI 子命令 |
+| 编号 | 事项 | 交付状态 | 实现摘要与验收结果 |
+| :---: | :--- | :---: | :--- |
+| **P2-1** | **`v6_editor` 窗口标题感知** | ✅ 已完成 | 升级 `src/editor/vocaloid6.ts` 与 `src/tools/editor.ts`：在 Windows 下通过 UTF-8 PowerShell 读取运行中 `VOCALOID6.exe` 的 `MainWindowTitle`，并针对 VOCALOID6 6.12.0.1 WPF 自绘标题栏（Win32 标题固定为 `"VOCALOID6 Editor"`）自动追加只读 UIAutomation 抓取顶栏 `TextBlock`（`"VOCALOID6 Editor - <project>"`），保留 `tasklist.exe` 兜底；精确区分 `target_open`（指引 `File → Revert`，检出 `*` 未保存提醒）、`other_project_open` / `untitled_open`（指引 `File → Open`）与 `unknown`，并同步暴露至 `v6_status` |
+| **P2-2** | **MCP 挂载自检与轻量 CLI 子命令** | ✅ 已完成 | 新增 `src/cli.ts` 并重构 `src/index.ts`：增强 `doctor` / `--doctor` 自动扫描主流 MCP 宿主配置文件（Antigravity / Gemini CLI / Claude Desktop / Claude Code / Cursor / VS Code / Windsurf 及 `--config`）校验挂载状态与编译产物路径；提供 `preflight <file.vpr>`（含 `--strict` 退出码门禁）、`inspect <file.vpr|score>`（自动识别 `.vpr` 与 `.mid`/`.musicxml`/`.vsqx`/`.svp`）及 `open <file.vpr>`（复用窗口标题感知）轻量 CLI 子命令，均支持 `--json` 机器可读输出且保持默认无参启动 MCP `stdio` 服务 |
 
 ---
 
