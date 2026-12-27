@@ -4,11 +4,11 @@
 
 面向 **VOCALOID6**（`.vpr` / VOCALOID:AI）的本地 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 服务器。通过无损读写原生 `.vpr` 工程、乐观锁防覆写保护与 `File → Revert` 热重载工作流，让任意 `stdio` MCP 客户端能够安全地参与 VOCALOID6 起稿、微创精修与导出干声质检——用于补足 VOCALOID6 缺乏官方实时脚本 API、社区缺少工程化 AI 轨 MCP 支持的缺口。
 
-![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
+[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
 > **当前状态**：**v1.0.0 稳定版（Phase 0–4 全部交付并验收）**——已通过自动化测试套件与 **VOCALOID6 `6.12.0.1`** 真机全链路实测，覆盖无损 `.vpr` 往返、日/英/中三语混唱、AI 表现力与局部曲线、曲谱双向流转（跨 `synthv-agent-bridge`）、BS.1770 响度质检与 YIN F0 乐谱—音频深度对齐分析。
 
-## 功能（规划）
+## 核心功能
 
 - **`.vpr` 无损双向读写**：原生建模 `type: 0`（经典轨）、`type: 1`（音频轨，默认只读保护）与 `type: 2`（VOCALOID:AI 轨），100% 透传未知 JSON 字段与 `Project/Audio/` 附属素材
 - **安全编辑与本地撤销栈**：读写分离（`readOnly` / `writeIntent`）+ 文件 SHA-256 指纹乐观锁（`contextId`），每次写入自动生成快照并原子落盘，支持 Diff 预览与一键回滚
@@ -18,7 +18,7 @@
 - **前期轻量自动作曲与曲谱导入**：前期保留纯 TypeScript 轻量规则/结构化旋律起稿（外部模型如 MIDI-GPT 仅作可插拔扩展口，不强绑 PyTorch），支持 MIDI / MusicXML / VSQX 体检预览与单声部安全导入
 - **两阶段音频客观质检**：通过热文件夹监听手动导出的干声 WAV——前期交付轻量版（时长、静音、削波、LUFS），后期扩展「乐谱—音频」F0 音高偏差与起止时值偏差分析
 
-### 计划暴露的聚合工具面
+### 聚合工具面
 
 参考 [`synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agent-bridge) 的聚合工具与按需自描述模式，收敛为 6 个核心 MCP 工具以控制上下文开销：
 
@@ -81,6 +81,7 @@ MCP Host (Claude Code / Codex / Antigravity)
 
 ```powershell
 npm install
+npm run check       # 一键运行类型检查、编译与全套测试
 npm run typecheck   # TypeScript 严格类型检查
 npm run build       # 编译至 dist/
 npm test            # 运行 Vitest 单元测试与 MCP stdio 端到端回归测试
@@ -127,11 +128,14 @@ vocaloid6-agent-bridge/
 
 | 文档 | 内容 |
 | --- | --- |
+| [milestone-v1.0.0.md](docs/milestone-v1.0.0.md) | v1.0.0 阶段性进展总结、真实业务演练复盘与 v1.1+ 后续待完善路线图 |
 | [project-plan.md](docs/project-plan.md) | 完整项目背景、需求边界、架构设计、八大模块规划、分阶段验收标准与 V6 真机实测结论 |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | VPR 6.5.1 归档结构、轨道枚举、`phoneme` 红线、`aiExp` 与 `midiEffects` 规范 |
 | [cross-engine-workflow.md](docs/cross-engine-workflow.md) | 与 `synthv-agent-bridge` 的双向曲谱流转与跨引擎协同指南 |
 | [prompt-cookbook.md](docs/prompt-cookbook.md) | 起稿、精修、三语混唱、和声与干声深度质检提示词示例集 |
 | [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | 配套 Agent Skill（含 `FileRevertCommand` 快捷键配置与 AI 轨调教铁律） |
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录与后续迭代规划 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发校验、VPR 6.5.1 开发红线与贡献指南 |
 
 ## 致谢与 License
 

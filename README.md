@@ -4,11 +4,11 @@
 
 A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for **VOCALOID6** (`.vpr` / VOCALOID:AI). Through lossless native `.vpr` round-tripping, optimistic concurrency guards, and a `File → Revert` hot-reload workflow, it enables any `stdio` MCP host to safely draft, refine, and audit VOCALOID6 projects—bridging the gap left by VOCALOID6's lack of an official live scripting API and engineering-grade VOCALOID:AI MCP tooling.
 
-![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
+[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
 > **Current Status**: **v1.0.0 Stable Release (Phase 0–4 complete)** — verified on live **VOCALOID6 `6.12.0.1`** across lossless `.vpr` round-tripping, JA/EN/ZH multilingual singing, AI expression & curve tuning, score import/export (`synthv-agent-bridge` interop), BS.1770 LUFS/LRA audio QC, and deep YIN F0 score-to-audio alignment diagnostics.
 
-## Planned Features
+## Core Features
 
 - **Lossless `.vpr` Round-Tripping**: Native modeling of `type: 0` (Classic), `type: 1` (Audio, read-only protected), and `type: 2` (VOCALOID:AI) tracks with 100% pass-through preservation of unknown JSON fields and bundled `Project/Audio/` assets
 - **Guarded Editing & Local Undo Stack**: Read/write separation (`readOnly` / `writeIntent`) with SHA-256 state fingerprinting (`contextId`), automatic pre-write snapshots, atomic file replacement, diff previews, and one-step rollback
@@ -18,7 +18,7 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 - **Lightweight Drafting & Score Import**: Retains pure-TypeScript rule/structure drafting in early phases (external neural models such as MIDI-GPT remain optional decoupled providers with no PyTorch hard dependency), plus inspect-before-import support for MIDI, MusicXML, and VSQX
 - **Two-Stage Objective Audio QC**: Watch-folder monitoring for manually exported dry vocal WAVs—starting with lightweight metrics (duration, silence ratio, peak/clipping, LUFS/LRA), then expanding to score-to-audio F0 pitch deviation and onset/offset timing deviation analysis
 
-### Planned Aggregated Tool Surface
+### Aggregated Tool Surface
 
 Inspired by [`synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agent-bridge), capabilities are consolidated into 6 core MCP tools with just-in-time action schema discovery to keep context overhead low:
 
@@ -81,6 +81,7 @@ Confirmed on a live **VOCALOID6 `6.12.0.1`** host; all implementation phases mus
 
 ```powershell
 npm install
+npm run check       # Run typecheck, build, and full test suite
 npm run typecheck   # Strict TypeScript type-checking
 npm run build       # Compile to dist/
 npm test            # Run Vitest unit & stdio MCP e2e tests
@@ -127,11 +128,14 @@ vocaloid6-agent-bridge/
 
 | Document | Contents |
 | --- | --- |
+| [milestone-v1.0.0.md](docs/milestone-v1.0.0.md) | v1.0.0 milestone summary, live workflow findings, and v1.1+ roadmap backlog (简体中文) |
 | [project-plan.md](docs/project-plan.md) | Full background, scope boundaries, architecture, 8-module breakdown, phased acceptance criteria, and live V6 findings (简体中文) |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | Verified VPR 6.5.1 archive structure, track types, phoneme gate, `aiExp` and `midiEffects` reference |
 | [cross-engine-workflow.md](docs/cross-engine-workflow.md) | Bidirectional score exchange & collaboration workflow with `synthv-agent-bridge` |
 | [prompt-cookbook.md](docs/prompt-cookbook.md) | Ready-to-use prompt examples for drafting, tuning, multilingual singing, and deep audio QC |
 | [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Companion Agent Skill with `FileRevertCommand` shortcut setup and AI tuning guardrails |
+| [CHANGELOG.md](CHANGELOG.md) | Release history and upcoming v1.1+ planned changes |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Local verification workflow, VPR 6.5.1 guardrails, and contribution guidelines |
 
 ## Acknowledgements & License
 
