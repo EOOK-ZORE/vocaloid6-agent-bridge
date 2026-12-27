@@ -1,40 +1,123 @@
 # vocaloid6-agent-bridge
 
-> A local, agent-native [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for **VOCALOID6** (`.vpr` / VOCALOID:AI), designed for lossless project round-tripping, guarded editing, fast hot-reload iteration, and staged audio quality feedback.
+面向 **VOCALOID6**（`.vpr` / VOCALOID:AI）的本地 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 服务器。通过无损读写原生 `.vpr` 工程、乐观锁防覆写保护与 `File → Revert` 热重载工作流，让任意 `stdio` MCP 客户端能够安全地参与 VOCALOID6 起稿、微创精修与导出干声质检——用于补足 VOCALOID6 缺乏官方实时脚本 API、社区缺少工程化 AI 轨 MCP 支持的缺口。
 
-> **Status**: Phase 0 — Initial repository & architecture planning (`v0.3` verified baseline against VOCALOID6 `6.12.0.1` / `.vpr` `6.5.1`).
+![status](https://img.shields.io/badge/status-Phase%200%20Planning-yellow) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
----
+> **当前状态**：项目处于 **Phase 0（初期架构与基建阶段）**，尚未发布可运行的 MCP 服务端代码。完整产品规划、需求边界与实测基线见 [项目方案策划书](docs/project-plan.md)。
 
-## Core Design Principles
+## 功能（规划）
 
-- **Native `.vpr` Lossless Round-Trip**: Full support for VOCALOID6 `type: 0` (Classic), `type: 1` (Audio, read-only protected), and `type: 2` (VOCALOID:AI) tracks, while transparently preserving unknown JSON fields and bundled audio assets.
-- **Guarded Editing & Local Undo Stack**: Inspired by `synthv-agent-bridge`, uses a compact aggregated MCP tool surface, `readOnly` / `writeIntent` state fingerprinting (`contextId`), atomic disk writes, automatic snapshots, and one-step rollback.
-- **Fast Hot-Reload Workflow**: Verified that VOCALOID6 holds no exclusive Windows file lock after loading and reloads external disk updates cleanly via `File → Revert` (`FileRevertCommand`).
-- **G2PA-First Multi-Language Alignment**: Prioritized rollout (**Japanese → English → Chinese**), leveraging VOCALOID6's built-in `G2PAManager_*` via verified non-empty placeholder + `isProtected: false` rules (and explicit phoneme locking with `isProtected: true`).
-- **Pragmatic Scope**: Keeps lightweight TypeScript composition scaffolding in early phases (with optional external model provider hooks), avoids fragile UI blind-clicking exports, and adds staged watch-folder audio QC (lightweight metrics first, then score-to-audio F0 pitch & timing deviation analysis).
-- **Clean-Room & Compliant**: Respects Yamaha VOCALOID6 licensing boundaries (no DLL injection, no `.vtb2` decryption) and distributes no third-party voicebanks, binaries, or copyrighted song audio.
+- **`.vpr` 无损双向读写**：原生建模 `type: 0`（经典轨）、`type: 1`（音频轨，默认只读保护）与 `type: 2`（VOCALOID:AI 轨），100% 透传未知 JSON 字段与 `Project/Audio/` 附属素材
+- **安全编辑与本地撤销栈**：读写分离（`readOnly` / `writeIntent`）+ 文件 SHA-256 指纹乐观锁（`contextId`），每次写入自动生成快照并原子落盘，支持 Diff 预览与一键回滚
+- **双通道声库索引**：自动读取 Windows 注册表识别本机扩展 V6 AI 声库，辅以本地模板 `.vpr` 采集法补全内置加密 `.vtb2` 声库（如 HARUKA / AKITO / SARAH / ALLEN）
+- **V6 AI 表现力与曲线精调**：支持 12 项 Note 级 `aiExp`、`isAiVibratoEnabled`、Part 级 `VoiceColor(S5*)`、`Take`、`Breath`、`SingingSkill` 及区间局部自动化曲线操作
+- **分阶段多语种对齐（日 → 英 → 中）**：依托 V6 原生 `G2PAManager_*` 自动音素生成与 `isProtected` 显式锁定机制，结合 Note 级 `langID`（`0` / `1` / `4`）支持同 Part 多语种混唱
+- **前期轻量自动作曲与曲谱导入**：前期保留纯 TypeScript 轻量规则/结构化旋律起稿（外部模型如 MIDI-GPT 仅作可插拔扩展口，不强绑 PyTorch），支持 MIDI / MusicXML / VSQX 体检预览与单声部安全导入
+- **两阶段音频客观质检**：通过热文件夹监听手动导出的干声 WAV——前期交付轻量版（时长、静音、削波、LUFS），后期扩展「乐谱—音频」F0 音高偏差与起止时值偏差分析
 
-## Documentation
+### 计划暴露的聚合工具面
 
-- [Project Plan & Verified V6.5.1 Baseline (简体中文)](docs/project-plan.md)
+参考 [`synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agent-bridge) 的聚合工具与按需自描述模式，收敛为 6 个核心 MCP 工具以控制上下文开销：
 
-## Requirements (Planned)
+| 工具 | 职责 |
+| --- | --- |
+| `v6_status` | 检测本机 VOCALOID6 环境、进程状态、已注册声库、当前工作副本与热文件夹状态 |
+| `v6_describe` | 返回能力目录，或按需返回单个 `action` 的详细入参 Schema 与取值约束 |
+| `v6_query` | 有界读取（支持按轨道/小节切片、字段投影与紧凑视图）；`writeIntent` 模式签发 `contextId` |
+| `v6_command` | 受乐观锁保护的原子写入（起稿、编辑音符/歌词/AI 参数/曲线、曲谱导入、快照回滚） |
+| `v6_review` | 只读静态工程预检（空音素拦截、重叠、音域、未转汉字提示）与热文件夹 WAV 客观质检 |
+| `v6_editor` | 状态感知唤起 VOCALOID6 打开工作副本，或引导已运行实例执行 `File → Revert` 热重载 |
 
-- Windows with a legitimate local installation of **VOCALOID6 Editor**
-- **Node.js 20.10+**
-- Any standard `stdio` MCP host (Claude Code, Codex, Antigravity, Cursor, etc.)
+## 工作原理
 
-## Acknowledgements
+与 Synthesizer V Studio 2 Pro 不同，VOCALOID6 未向外部开放官方实时脚本 API。本项目不采用注入 DLL、解密声库或脆弱 UI 盲点导出路线，而是基于**无损 `.vpr` 文件协同 + 官方 `File → Revert` 热重载 + 手动导出热文件夹回流**构建稳定闭环：
 
-This is an independent, clean-room TypeScript implementation inspired by prior community exploration and engineering benchmarks:
+```
+MCP Host (Claude Code / Codex / Antigravity)
+  ──MCP stdio──► vocaloid6-agent-bridge (TypeScript)
+                   ├─ 乐观锁校验 + 本地快照 + 原子写盘 ──► 工作副本 .vpr
+                   └─ 热文件夹监听 + 客观音频质检 ◄──── 手动导出干声 .wav
+                                                          ▲
+  工作副本 .vpr ──打开 / File→Revert 热重载──► VOCALOID6 Editor
+```
 
-- [`LinNew233/vocaloid6-mcp`](https://github.com/LinNew233/vocaloid6-mcp) — pioneering community exploration of VOCALOID6 MCP workflows.
-- [`SynthVCopilot/synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agent-bridge) — architectural inspiration for compact aggregated MCP tools, `writeIntent` optimistic concurrency guards, and clear responsibility boundaries.
-- [`N0zoM1z0/vocaloid-mcp`](https://github.com/N0zoM1z0/vocaloid-mcp) (MIT) — engineering reference for Japanese mora alignment, preflight diagnostics, and objective audio quality loops.
+1. **改前同步**：用户在 VOCALOID6 中按 `Ctrl+S` 保存，MCP 通过 `v6_query(writeIntent)` 读取目标小节并绑定当前文件 SHA-256 指纹
+2. **安全写入**：`v6_command` 校验指纹未过期、拦截非法字段后，归档本地快照并通过临时文件原子替换 `.vpr`
+3. **快速试听**：由于 V6 加载后不锁定磁盘文件，用户直接在 V6 中触发 `File → Revert`（可自定义绑定 `FileRevertCommand` 快捷键）即可 1 秒从磁盘热重载，无需重启编辑器
+4. **质检闭环**：用户手动导出干声至约定热文件夹，MCP 自动绑定对应 `.vpr` 版本并输出客观诊断报告
 
-VOCALOID and VOCALOID6 are trademarks or registered trademarks of Yamaha Corporation. This independent project is not affiliated with or endorsed by Yamaha Corporation.
+## 使用要求
 
-## License
+- Windows + 本地正版 **VOCALOID6 Editor**
+- **Node.js 20.10+**（原生 Windows 运行，不依赖 WSL2 或 Python/PyTorch）
+- 任意支持本地 `stdio` MCP 的客户端（Claude Code、Codex、Antigravity、Cursor 等）
+- 已实测宿主基线：**VOCALOID6 Editor `6.12.0.1`**（`.vpr` 协议版本 `6.5.1`）
 
-[MIT](LICENSE)
+## 踩坑记录
+
+已在本地 VOCALOID6 `6.12.0.1` 上实测验证的关键约束，后续开发须严格遵守：
+
+1. **轨道 `type` 枚举值**：`0` = 经典 VOCALOID 轨，`1` = Audio 音频轨，`2` = **VOCALOID:AI 轨**（不可误写为 `1`）
+2. **`phoneme` 严禁为空串 `""`、`null` 或省略键**：V6 打开时不弹窗报错，但会**静默丢弃所有缺失有效 `phoneme` 的音符**
+3. **官方 G2PA 自动触发铁律**：只要写入任意非空占位字符串（如 `"a"`）并设 `isProtected: false`，V6 加载时会自动调用内置五语种 `G2PAManager_*` 重算标准 X-SAMPA 音素；需手工锁定音素时再设 `isProtected: true`
+4. **G2PA 输入边界**：日文汉字（如 `桜`）与中文汉字（如 `你`）均会退回默认音素 `'a'`；单音符填入英文多音节词（如 `hello`）会退回 `'u:'`。写入前必须完成**日文转假名、英文拆音节、中文转拼音**
+5. **多语种混唱层级**：AI 轨在 Part 级用 `part.aiVoice.langIDs` 声明启用语种（`0`=日、`1`=英、`4`=中），具体语种挂在 **Note 级 `langID`**，同一 Part 内可逐音符自由混唱；经典轨仅支持 Part 级单语种 `part.voice.langID`
+6. **无文件锁与单实例行为**：V6 完全加载工程后立即释放文件句柄，支持外部原子替换并通过 `File → Revert` 直接热重载；但 V6 为单实例应用，已运行时再次执行 `VOCALOID6.exe <path>` 会静默退出、不会切换或刷新当前工程，且冷启动可能弹出更新提醒框阻塞加载
+
+## 开发路线
+
+| 阶段 | 核心目标 | 状态 |
+| --- | --- | --- |
+| **Phase 0** | 独立 TS 仓库基建、依赖配置、AI 轨控制曲线枚举补测与脱敏基准夹具 | 进行中 |
+| **Phase 1 (MVP)** | `.vpr` 无损双向读写、6 个聚合工具、乐观锁与快照回滚、双通道声库索引、日文基础入轨与轻量自动作曲 | 待开始 |
+| **Phase 2** | 完整 V6 AI 参数（`aiExp` / `VoiceColor(S5*)` / `Take` / `Breath`）与局部曲线、日文精细对齐、英语拓展、曲谱导入与和声轨 | 待开始 |
+| **Phase 3** | 静态工程预检、热文件夹轻量音频质检（时长/静音/削波/LUFS）、中文与三语混唱、外部作曲模型扩展口 | 待开始 |
+| **Phase 4** | 「乐谱—音频」深度分析（F0 音高偏差 + 时值偏差）、配套 Agent Skill、与 `synthv-agent-bridge` 跨引擎协作工作流 | 待开始 |
+
+### 基础脚本（Phase 0 安装依赖后启用）
+
+```powershell
+npm run typecheck   # TypeScript 严格类型检查
+npm run build       # 编译至 dist/
+npm test            # 运行 Vitest 单元测试与样本回归集
+```
+
+## 已知限制
+
+- 受限于 VOCALOID6 无官方实时脚本 API，交互模式为「保存 → 改盘 → `Revert` 热重载」的回合制协同，不支持读取编辑器实时选区、控制视口或调用软件原生 `Ctrl+Z`
+- 工程保存与干声导出由用户在 VOCALOID6 内主动确认，本工具不做脆弱的桌面 UI 盲点渲染
+- 若用户在 V6 中修改工程后忘记保存，或 MCP 写入后忘记 `Revert` 就直接覆盖保存，可能造成内存与磁盘状态错位（可通过工作副本与本地快照栈兜底恢复）
+- 仓库不包含 VOCALOID6 二进制文件、声库数据、激活信息或受版权保护的成品音频
+
+## 目录结构
+
+```
+vocaloid6-agent-bridge/
+├── docs/
+│   └── project-plan.md       项目方案策划书（含 V6.12.0.1 / VPR 6.5.1 实测基线）
+├── src/                      （规划）TypeScript 源码（协议层 / VPR 引擎 / 对齐 / 质检）
+├── tests/                    （规划）单元测试与脱敏 .vpr 基准回归夹具
+├── package.json              Node.js 20+ ESM 工程配置
+├── tsconfig.json             TypeScript 严格编译配置
+├── .editorconfig
+├── .gitignore
+├── LICENSE                   MIT License
+└── README.md
+```
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [project-plan.md](docs/project-plan.md) | 完整项目背景、需求边界、架构设计、八大模块规划、分阶段验收标准与 V6 真机实测结论 |
+
+## 致谢与 License
+
+本项目采用 **MIT** 协议发布（见 [LICENSE](LICENSE)），为独立清洁室 TypeScript 实现。设计与工程方向受到以下开源项目的启发，特此致谢：
+
+- [`LinNew233/vocaloid6-mcp`](https://github.com/LinNew233/vocaloid6-mcp) — VOCALOID6 MCP 工作流的早期社区探索
+- [`SynthVCopilot/synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agent-bridge) — 聚合工具面、`writeIntent` 乐观锁与职责边界设计的工程标杆
+- [`N0zoM1z0/vocaloid-mcp`](https://github.com/N0zoM1z0/vocaloid-mcp)（MIT）— 日语拍数对齐、工程预检与客观音频质检闭环参考
+
+VOCALOID 与 VOCALOID6 为 Yamaha Corporation 的商标或注册商标。本项目为独立开源项目，与 Yamaha Corporation 无关。
