@@ -140,7 +140,7 @@ describe("v1.2: Agent CLI 读写闭环", () => {
     const summary = parseStdout(q!.stdout);
     const summaryData = summary.data as Record<string, unknown>;
     expect(String(summaryData.contextId)).toMatch(/^v6w_/);
-    expect(summary.savedTo).toBe(path.join(dir, "out", "notes.json"));
+    expect(summary.savedTo).toBe(await fs.realpath(path.join(dir, "out", "notes.json")));
     expect(q!.stdout.length).toBeLessThan(Number(summary.bytes));
     const full = JSON.parse(await fs.readFile(path.join(dir, "out", "notes.json"), "utf8"));
     expect(full.ok).toBe(true);
