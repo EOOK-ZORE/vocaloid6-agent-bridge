@@ -5,7 +5,7 @@ import {
 import { analyzeScoreAudioAlignment } from "../review/score-audio-align.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import { BridgeError, type ToolResult } from "../types/protocol.js";
-import { discoverVoicebanks } from "../voicebanks/registry.js";
+import { discoverVoicebanks, parsePitchInput } from "../voicebanks/registry.js";
 import { computeFileSha256, readVprArchive } from "../vpr/archive.js";
 
 export interface ReviewParams {
@@ -108,10 +108,17 @@ export async function handleReview(
       discoverVoicebanks(runtime.config.voicebankCachePath, { includeUnindexedBuiltins: false }),
     ]);
 
-    const preflightOpts: { minPitch?: number; maxPitch?: number; minNoteMs?: number } = {};
-    if (typeof args.minPitch === "number") preflightOpts.minPitch = args.minPitch;
-    if (typeof args.maxPitch === "number") preflightOpts.maxPitch = args.maxPitch;
+    const preflightOpts: Parameters<typeof runStaticPreflight>[2] = {};
+    if (typeof args.minPitch === "number" || typeof args.minPitch === "string") {
+      preflightOpts.minPitch = parsePitchInput(args.minPitch, "minPitch");
+    }
+    if (typeof args.maxPitch === "number" || typeof args.maxPitch === "string") {
+      preflightOpts.maxPitch = parsePitchInput(args.maxPitch, "maxPitch");
+    }
     if (typeof args.minNoteMs === "number") preflightOpts.minNoteMs = args.minNoteMs;
+    if (typeof args.enableJaPronunciationHints === "boolean") {
+      preflightOpts.enableJaPronunciationHints = args.enableJaPronunciationHints;
+    }
 
     const report = runStaticPreflight(archive.sequence, voicebanks, preflightOpts);
     return okResult({
@@ -156,7 +163,9 @@ export async function handleReview(
 
     const alignOpts: Parameters<typeof analyzeScoreAudioAlignment>[2] = {};
     if (typeof args.trackIndex === "number") alignOpts.trackIndex = args.trackIndex;
-    if (typeof args.partIndex === "number") alignOpts.partIndex = args.partIndex;
+    if (typeof args.partIndex === "number" || args.partIndex === "all") {
+      alignOpts.partIndex = args.partIndex;
+    }
     if (typeof args.audioOffsetSec === "number") alignOpts.audioOffsetSec = args.audioOffsetSec;
     if (typeof args.pitchToleranceCents === "number") {
       alignOpts.pitchToleranceCents = args.pitchToleranceCents;

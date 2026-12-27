@@ -2,7 +2,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { ScaleName, StructureName } from "../compose/generator.js";
 import { generateDraftWithProvider } from "../compose/provider.js";
-import { buildHarmonyAiTrack, type HarmonyIntervalType } from "../harmony/generator.js";
+import {
+  buildHarmonyAiTrackFromParts,
+  type HarmonyIntervalType,
+} from "../harmony/generator.js";
 import {
   alignLyricUnitsToCount,
   prepareLyricsUnified,
@@ -29,28 +32,37 @@ import type {
   VprController,
   VprNote,
   VprSequence,
+  VprTrack,
   VprVocalPart,
 } from "../types/vpr.js";
 import {
   discoverVoicebanks,
   importVoicebanksFromTemplateVpr,
+  readLocalStylePresets,
   resolveVoicebank,
+  setVoicebankComfortRange,
 } from "../voicebanks/registry.js";
 import {
   computeSha256,
   packVprBuffer,
   readVprArchive,
+  writePackedVprAtomic,
   writeVprArchiveAtomic,
+  type PreservedZipEntry,
 } from "../vpr/archive.js";
+import {
+  buildAudioTrackAndAsset,
+  pruneOrphanAudioAssets,
+} from "../vpr/audio-track.js";
 import { buildVprNote, createVprSequence } from "../vpr/builder.js";
 import {
   AI_EXP_KEYS,
   barToTick,
   createDefaultAiExp,
   createDefaultAiMidiEffects,
+  getBarDurationTicks,
   LANG_ID,
   SAFE_G2PA_PLACEHOLDER_PHONEME,
-  TICKS_PER_BEAT,
   TRACK_TYPE,
 } from "../vpr/constants.js";
 import {
@@ -59,6 +71,14 @@ import {
   ensureVoiceDeclared,
   summarizeSequence,
 } from "../vpr/model.js";
+import {
+  applyTrackMix,
+  createVocalPartInTrack,
+  resolveStylePreset,
+  resolveTargetPartIndices,
+  splitVocalPartInTrack,
+  transposeTrackParts,
+} from "../vpr/structure.js";
 
 export interface CommandParams {
   action: string;
@@ -126,13 +146,49 @@ function clamp01(v: number): number {
   return Math.max(0, Math.min(1, Number(v.toFixed(4))));
 }
 
+interface MutationOutcome {
+  summary: string;
+  warnings?: string[];
+  details?: Record<string, unknown>;
+}
+
+const GUARDED_MUTATION_ACTIONS = new Set<string>([
+  "add_notes",
+  "edit_notes",
+  "delete_notes",
+  "set_lyrics",
+  "set_voice",
+  "set_style",
+  "set_midi_effects",
+  "set_controllers",
+  "tune_ai_expression",
+  "transform_curve",
+  "transpose",
+  "generate_harmony",
+  "add_audio_track",
+  "remove_audio_track",
+  "set_track_mix",
+  "add_track",
+  "delete_track",
+  "create_part",
+  "rename_part",
+  "split_part",
+  "delete_part",
+]);
+
+const MAX_BATCH_OPERATIONS = 50;
+
 /**
- * 执行受乐观锁 + 自动本地快照 + 原子写盘保护的已有工程修改。
+ * 执行受乐观锁 + 分层自动本地快照 + 单次打包原子写盘保护的已有工程修改。
  */
 async function executeGuardedMutation(
   runtime: BridgeRuntime,
   params: CommandParams,
-  mutate: (sequence: VprSequence, args: Record<string, unknown>) => Promise<{ summary: string; warnings?: string[] }>,
+  mutate: (
+    sequence: VprSequence,
+    args: Record<string, unknown>,
+    extraEntries: PreservedZipEntry[],
+  ) => Promise<MutationOutcome>,
 ): Promise<ToolResult<Record<string, unknown>>> {
   const args = params.args ?? {};
   const expectedEffect: ExpectedEffect = params.expectedEffect ?? "allowAlreadySatisfied";
@@ -143,17 +199,20 @@ async function executeGuardedMutation(
   // 1. 校验乐观锁 writeIntent contextId 与磁盘 SHA-256
   await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
 
-  // 2. 无损读取最新 .vpr，并深拷贝 before 状态用于 Diff
+  // 2. 无损读取最新 .vpr，保留写前 sequence 深拷贝与 extraEntries 浅引用列表（音频字节零拷贝）
   const archive = await readVprArchive(projectPath);
   const beforeClone = structuredClone(archive.sequence);
+  const beforeExtraEntries = [...archive.extraEntries];
 
-  // 3. 在内存中执行修改
-  const mutationInfo = await mutate(archive.sequence, args);
+  // 3. 在内存中执行修改（允许安全增删 Project/Audio/* 音频资产）
+  const mutationInfo = await mutate(archive.sequence, args, archive.extraEntries);
 
-  // 4. 先预打包（内置 phoneme 红线门禁）并计算新 SHA-256
-  const previewBuf = await packVprBuffer(archive.sequence, archive.extraEntries);
-  const previewSha = computeSha256(previewBuf);
-  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, previewSha);
+  // 4. 仅执行一次打包（内置 phoneme 红线门禁 + 音频 STORE/DEFLATE_FAST 策略），直接复用于落盘
+  const packedBuf = await packVprBuffer(archive.sequence, archive.extraEntries, {
+    audioCompression: runtime.config.audioZipCompression,
+  });
+  const packedSha = computeSha256(packedBuf);
+  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, packedSha);
 
   if (!diff.changed && expectedEffect === "mustChange") {
     throw new BridgeError(
@@ -163,19 +222,21 @@ async function executeGuardedMutation(
     );
   }
 
-  // 5. 写前归档本地快照，再原子写盘
+  // 5. 写前归档本地分层快照（未改动大音频时仅存轻量 JSON + 哈希索引），再复用 Buffer 原子写盘
   const snapshot = await runtime.snapshotStore.createSnapshot({
     projectPath: archive.filePath,
     action: params.action,
     summary: mutationInfo.summary,
     beforeSha256: archive.sha256,
+    beforeArchive: {
+      ...archive,
+      sequence: beforeClone,
+      extraEntries: beforeExtraEntries,
+    },
+    afterExtraEntries: archive.extraEntries,
   });
 
-  const written = await writeVprArchiveAtomic(
-    archive.filePath,
-    archive.sequence,
-    archive.extraEntries,
-  );
+  const written = await writePackedVprAtomic(archive.filePath, packedBuf, packedSha);
   await runtime.snapshotStore.updateSnapshotAfterHash(
     archive.filePath,
     snapshot.snapshotId,
@@ -203,17 +264,21 @@ async function executeGuardedMutation(
     okOpts.warnings = mutationInfo.warnings;
   }
 
-  return okResult(
-    {
-      action: params.action,
-      projectPath: written.filePath,
-      fileSha256: written.sha256,
-      sizeBytes: written.sizeBytes,
-      snapshotId: snapshot.snapshotId,
-      diff: finalDiff,
-    },
-    okOpts,
-  );
+  const payload: Record<string, unknown> = {
+    action: params.action,
+    projectPath: written.filePath,
+    fileSha256: written.sha256,
+    sizeBytes: written.sizeBytes,
+    snapshotId: snapshot.snapshotId,
+    snapshotFormat: snapshot.format ?? "full_vpr",
+    savedAudioCopyBytes: snapshot.savedAudioCopyBytes ?? 0,
+    diff: finalDiff,
+  };
+  if (mutationInfo.details) {
+    payload.details = mutationInfo.details;
+  }
+
+  return okResult(payload, okOpts);
 }
 
 export async function handleCommand(
@@ -226,14 +291,67 @@ export async function handleCommand(
   // ── 无需既有工程 contextId 的独立动作 ──
 
   if (action === "import_template_voicebanks") {
-    const templateVprPath = typeof args.templateVprPath === "string" ? args.templateVprPath.trim() : "";
-    if (!templateVprPath) {
-      throw new BridgeError("INVALID_ARGS", "import_template_voicebanks 需要 templateVprPath 参数。");
+    const rawTarget =
+      typeof args.templateVprPath === "string" && args.templateVprPath.trim()
+        ? args.templateVprPath.trim()
+        : typeof args.templatePath === "string" && args.templatePath.trim()
+          ? args.templatePath.trim()
+          : typeof args.directoryPath === "string" && args.directoryPath.trim()
+            ? args.directoryPath.trim()
+            : "";
+    if (!rawTarget) {
+      throw new BridgeError(
+        "INVALID_ARGS",
+        "import_template_voicebanks 需要 templateVprPath（单个 .vpr 或工程目录路径）。",
+      );
     }
+    const scanOpts: { recursive?: boolean; maxDepth?: number } = {};
+    if (typeof args.recursive === "boolean") scanOpts.recursive = args.recursive;
+    if (typeof args.maxDepth === "number") scanOpts.maxDepth = args.maxDepth;
+
     const res = await importVoicebanksFromTemplateVpr(
-      templateVprPath,
+      rawTarget,
       runtime.config.voicebankCachePath,
+      scanOpts,
     );
+    const warnings =
+      res.skippedFiles.length > 0
+        ? res.skippedFiles.map((s) => `跳过无效文件 ${s.path}: ${s.reason}`)
+        : undefined;
+    return okResult(
+      {
+        action,
+        ...res,
+      },
+      warnings ? { warnings } : undefined,
+    );
+  }
+
+  if (action === "configure_voicebank") {
+    const voice = typeof args.voice === "string" ? args.voice.trim() : "";
+    const minPitch =
+      typeof args.minPitch === "number" || typeof args.minPitch === "string"
+        ? args.minPitch
+        : undefined;
+    const maxPitch =
+      typeof args.maxPitch === "number" || typeof args.maxPitch === "string"
+        ? args.maxPitch
+        : undefined;
+    if (!voice || minPitch === undefined || maxPitch === undefined) {
+      throw new BridgeError(
+        "INVALID_ARGS",
+        "configure_voicebank 需要 voice、minPitch 与 maxPitch 参数（支持 MIDI 整数或音名如 F3 / A5）。",
+      );
+    }
+    const cfgParams: Parameters<typeof setVoicebankComfortRange>[1] = {
+      voice,
+      minPitch,
+      maxPitch,
+    };
+    if (typeof args.name === "string" && args.name.trim()) {
+      cfgParams.name = args.name.trim();
+    }
+    const res = await setVoicebankComfortRange(runtime.config.voicebankCachePath, cfgParams);
     return okResult({
       action,
       ...res,
@@ -296,7 +414,9 @@ export async function handleCommand(
     }
 
     const seq = createVprSequence(seqOpts);
-    const written = await writeVprArchiveAtomic(absPath, seq);
+    const written = await writeVprArchiveAtomic(absPath, seq, [], {
+      audioCompression: runtime.config.audioZipCompression,
+    });
     runtime.activeProjectPath = written.filePath;
     await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
 
@@ -409,7 +529,9 @@ export async function handleCommand(
       notes: draft.notes,
     });
 
-    const written = await writeVprArchiveAtomic(absPath, seq);
+    const written = await writeVprArchiveAtomic(absPath, seq, [], {
+      audioCompression: runtime.config.audioZipCompression,
+    });
     runtime.activeProjectPath = written.filePath;
     await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
 
@@ -509,6 +631,9 @@ export async function handleCommand(
     if (typeof args.preserveExplicitPhonemes === "boolean") {
       extractOpts.preserveExplicitPhonemes = args.preserveExplicitPhonemes;
     }
+    if (typeof args.preserveGroups === "boolean") {
+      extractOpts.preserveGroups = args.preserveGroups;
+    }
 
     const extracted = await extractScoreTrackToVprNotes(scorePath, extractOpts);
     const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
@@ -523,10 +648,96 @@ export async function handleCommand(
         ? args.trackName.trim()
         : extracted.sourceTrackName;
 
+    const cachedStyles = await readLocalStylePresets(runtime.config.voicebankCachePath);
+    const style =
+      typeof args.styleName === "string" || typeof args.stylePresetID === "string"
+        ? resolveStylePreset(
+            typeof args.styleName === "string" ? args.styleName : undefined,
+            typeof args.stylePresetID === "string" ? args.stylePresetID : undefined,
+            { cachedStyles, voiceCompID: voice.compID },
+          )
+        : {
+            styleName: "No Effect",
+            stylePresetID: "0c29827a-4289-495d-94d2-e23602d346c6",
+            source: "builtin" as const,
+          };
+
+    const applyStyleEffects = Boolean(args.applyMidiEffects);
+    const buildImportedParts = (): VprVocalPart[] =>
+      extracted.parts.map((pt) => ({
+        name: pt.name,
+        pos: pt.pos,
+        duration: pt.duration,
+        styleName: style.styleName,
+        stylePresetID: style.stylePresetID,
+        aiVoice: {
+          compID: voice.compID,
+          langIDs: voice.langIDs.map((langID) => ({ langID })),
+        },
+        midiEffects:
+          applyStyleEffects && style.midiEffects && style.midiEffects.length > 0
+            ? structuredClone(style.midiEffects)
+            : createDefaultAiMidiEffects(),
+        notes: pt.notes,
+      }));
+
+    // 若 .svp 携带关联音频轨且调用方开启 importAudioTracks=true，自动安全转码并构建音频轨
+    const importAudioTracks = Boolean(args.importAudioTracks);
+    const collectImportedAudio = async (
+      targetSampleRate: number,
+    ): Promise<{
+      tracks: VprTrack[];
+      assets: PreservedZipEntry[];
+      importedSummaries: Array<Record<string, unknown>>;
+      warnings: string[];
+    }> => {
+      const tracks: VprTrack[] = [];
+      const assets: PreservedZipEntry[] = [];
+      const importedSummaries: Array<Record<string, unknown>> = [];
+      const warnings: string[] = [];
+
+      if (!importAudioTracks || !extracted.score.audioTracks?.length) {
+        return { tracks, assets, importedSummaries, warnings };
+      }
+
+      const anyAudioSolo = extracted.score.audioTracks.some((a) => a.solo);
+      for (const aTrack of extracted.score.audioTracks) {
+        try {
+          await fs.access(aTrack.resolvedPath);
+        } catch {
+          warnings.push(`关联音频文件未找到，已跳过导入: ${aTrack.resolvedPath}`);
+          continue;
+        }
+        // 若源工程中有部分音轨处于 solo 状态，则未 solo 的参考轨默认静音，贴合原工程监听意图
+        const shouldMute = aTrack.mute || (anyAudioSolo && !aTrack.solo);
+        const built = await buildAudioTrackAndAsset(aTrack.resolvedPath, {
+          trackName: aTrack.name,
+          pos: aTrack.pos,
+          volumeDb: aTrack.gainDecibel,
+          isMuted: shouldMute,
+          targetSampleRate,
+        });
+        tracks.push(built.track);
+        assets.push(built.assetEntry);
+        importedSummaries.push({
+          trackName: built.track.name,
+          originalName: built.audioInfo.originalName,
+          durationMs: built.audioInfo.durationMs,
+          antiClippingApplied: built.audioInfo.antiClippingApplied,
+          gainApplied: built.audioInfo.gainApplied,
+          isMuted: built.track.isMuted,
+        });
+      }
+      return { tracks, assets, importedSummaries, warnings };
+    };
+
     if (createNew) {
       await assertNotExistsUnlessOverwrite(absProjectPath, Boolean(args.overwrite));
       const seq = createVprSequence({
-        title: extracted.score.title,
+        title:
+          typeof args.title === "string" && args.title.trim()
+            ? args.title.trim()
+            : extracted.score.title,
         bpm: extracted.score.bpm,
         timeSigNumer: extracted.score.timeSigNumer,
         timeSigDenom: extracted.score.timeSigDenom,
@@ -535,10 +746,33 @@ export async function handleCommand(
         voiceCompID: voice.compID,
         voiceName: voice.name,
         langIDs: voice.langIDs,
-        notes: extracted.notes,
+        notes: [],
       });
-      const written = await writeVprArchiveAtomic(absProjectPath, seq);
+      seq.tracks[0]!.parts = buildImportedParts();
+
+      const audioImport = await collectImportedAudio(seq.masterTrack.samplingRate ?? 44100);
+      for (const t of audioImport.tracks) {
+        seq.tracks.push(t);
+      }
+
+      const written = await writeVprArchiveAtomic(absProjectPath, seq, audioImport.assets, {
+        audioCompression: runtime.config.audioZipCompression,
+      });
       runtime.activeProjectPath = written.filePath;
+      await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+
+      const warnings: string[] = [...audioImport.warnings];
+      if (extracted.skippedIncompatiblePhonemeCount > 0) {
+        warnings.push(
+          `有 ${extracted.skippedIncompatiblePhonemeCount} 处非标准自定义音素已回退交由 V6 原生 G2PA 重算。`,
+        );
+      }
+
+      const okOpts: { warnings?: string[]; nextStepHint: string } = {
+        nextStepHint: "曲谱已清洗并生成 AI 轨 .vpr，可用 v6_review(preflight) 体检或打开 V6 试听。",
+      };
+      if (warnings.length > 0) okOpts.warnings = warnings;
+
       return okResult(
         {
           action,
@@ -549,22 +783,24 @@ export async function handleCommand(
             sourceFormat: extracted.score.format,
             sourceTrackIndex: extracted.sourceTrackIndex,
             sourceTrackName: extracted.sourceTrackName,
+            partCount: extracted.parts.length,
+            partNames: extracted.parts.map((p) => p.name),
             noteCount: extracted.notes.length,
+            preservedPhonemeCount: extracted.preservedPhonemeCount,
             droppedPolyphonyCount: extracted.droppedPolyphonyCount,
             trimmedOverlapCount: extracted.trimmedOverlapCount,
           },
+          importedAudioTracks: audioImport.importedSummaries,
           voice,
+          style,
         },
-        { nextStepHint: "曲谱已清洗并生成 AI 轨 .vpr，可用 v6_review(preflight) 体检或打开 V6 试听。" },
+        okOpts,
       );
     }
 
     // 追加到既有 .vpr：严格走乐观锁 + 本地快照保护，且默认不篡改原曲速
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
+    return executeGuardedMutation(runtime, params, async (seq, a, extraEntries) => {
       ensureVoiceDeclared(seq, voice.compID, voice.name);
-      const barTicks = TICKS_PER_BEAT * 4;
-      const maxEnd = extracted.notes.reduce((m, n) => Math.max(m, n.pos + n.duration), 0);
-      const partDuration = Math.max(barTicks * 8, Math.ceil((maxEnd + barTicks) / barTicks) * barTicks);
 
       seq.tracks.push({
         type: TRACK_TYPE.AI,
@@ -578,21 +814,16 @@ export async function handleCommand(
         isMuted: false,
         isSoloMode: false,
         lastScrollPositionNoteNumber: 64,
-        parts: [
-          {
-            pos: 0,
-            duration: partDuration,
-            styleName: "No Effect",
-            stylePresetID: "0c29827a-4289-495d-94d2-e23602d346c6",
-            aiVoice: {
-              compID: voice.compID,
-              langIDs: voice.langIDs.map((langID) => ({ langID })),
-            },
-            midiEffects: createDefaultAiMidiEffects(),
-            notes: extracted.notes,
-          },
-        ],
+        parts: buildImportedParts(),
       });
+
+      const audioImport = await collectImportedAudio(seq.masterTrack.samplingRate ?? 44100);
+      for (const t of audioImport.tracks) {
+        seq.tracks.push(t);
+      }
+      for (const asset of audioImport.assets) {
+        extraEntries.push(asset);
+      }
 
       if (a.applyTempo === true && extracted.score.bpm > 20 && extracted.score.bpm < 300) {
         const tempoVal = Math.round(extracted.score.bpm * 100);
@@ -600,25 +831,187 @@ export async function handleCommand(
         seq.masterTrack.tempo.events = [{ pos: 0, value: tempoVal }];
       }
 
-      const warnings: string[] = [];
+      const warnings: string[] = [...audioImport.warnings];
       if (extracted.droppedPolyphonyCount > 0) {
         warnings.push(`单声部清洗移除了 ${extracted.droppedPolyphonyCount} 个同拍复音和弦音符。`);
       }
       if (extracted.trimmedOverlapCount > 0) {
         warnings.push(`单声部清洗截断消除了 ${extracted.trimmedOverlapCount} 处跨音符重叠。`);
       }
+      if (extracted.skippedIncompatiblePhonemeCount > 0) {
+        warnings.push(
+          `有 ${extracted.skippedIncompatiblePhonemeCount} 处非标准自定义音素已回退交由 V6 原生 G2PA 重算。`,
+        );
+      }
 
       return {
-        summary: `从 ${extracted.score.format} 导入轨「${trackName}」(${extracted.notes.length} 音符)`,
+        summary: `从 ${extracted.score.format} 导入轨「${trackName}」(${extracted.parts.length} Part, ${extracted.notes.length} 音符${audioImport.tracks.length > 0 ? `, +${audioImport.tracks.length} 音频轨` : ""})`,
         warnings,
+        details: {
+          partCount: extracted.parts.length,
+          partNames: extracted.parts.map((p) => p.name),
+          preservedPhonemeCount: extracted.preservedPhonemeCount,
+          importedAudioTracks: audioImport.importedSummaries,
+        },
       };
     });
   }
 
-  // ── 需要 writeIntent 乐观锁保护的既有工程修改动作 ──
+  // ── P1-1：单 contextId 原子复合批处理事务 ──
 
+  if (action === "batch") {
+    return executeGuardedMutation(runtime, params, async (seq, a, extraEntries) => {
+      if (!Array.isArray(a.operations) || a.operations.length === 0) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          "batch 需要非空的 operations 数组（每项为 { action, args }）。",
+        );
+      }
+      if (a.operations.length > MAX_BATCH_OPERATIONS) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          `batch 单次最多允许 ${MAX_BATCH_OPERATIONS} 项操作（当前传入 ${a.operations.length} 项）。`,
+        );
+      }
+
+      const stepResults: Array<{
+        stepIndex: number;
+        action: string;
+        summary: string;
+        details?: Record<string, unknown>;
+        warnings?: string[];
+      }> = [];
+      const mergedWarnings: string[] = [];
+      const seenWarnings = new Set<string>();
+
+      for (let i = 0; i < a.operations.length; i++) {
+        const rawOp = a.operations[i] as Record<string, unknown> | null | undefined;
+        const opAction =
+          rawOp && typeof rawOp.action === "string" ? rawOp.action.trim() : "";
+        if (!opAction) {
+          throw new BridgeError(
+            "INVALID_ARGS",
+            `batch operations[${i}] 缺少非空 action 字段。`,
+            { details: { batchStepIndex: i } },
+          );
+        }
+        if (opAction === "batch" || !GUARDED_MUTATION_ACTIONS.has(opAction)) {
+          throw new BridgeError(
+            "INVALID_ARGS",
+            `batch operations[${i}] 不支持在事务内执行动作 "${opAction}"。`,
+            {
+              details: {
+                batchStepIndex: i,
+                batchAction: opAction,
+                supportedBatchActions: Array.from(GUARDED_MUTATION_ACTIONS),
+              },
+            },
+          );
+        }
+
+        const opArgs =
+          rawOp && rawOp.args && typeof rawOp.args === "object"
+            ? (rawOp.args as Record<string, unknown>)
+            : {};
+
+        try {
+          const outcome = await applyInMemoryMutation(runtime, opAction, seq, opArgs, extraEntries);
+          const item: {
+            stepIndex: number;
+            action: string;
+            summary: string;
+            details?: Record<string, unknown>;
+            warnings?: string[];
+          } = {
+            stepIndex: i,
+            action: opAction,
+            summary: outcome.summary,
+          };
+          if (outcome.details) item.details = outcome.details;
+          if (outcome.warnings && outcome.warnings.length > 0) {
+            item.warnings = outcome.warnings;
+            for (const w of outcome.warnings) {
+              if (!seenWarnings.has(w)) {
+                seenWarnings.add(w);
+                mergedWarnings.push(w);
+              }
+            }
+          }
+          stepResults.push(item);
+        } catch (err) {
+          if (err instanceof BridgeError) {
+            const errOpts: { details: Record<string, unknown>; recoveryHint?: string } = {
+              details: {
+                ...(err.details ?? {}),
+                batchStepIndex: i,
+                batchAction: opAction,
+                abortedAtomically: true,
+              },
+            };
+            if (err.recoveryHint !== undefined) {
+              errOpts.recoveryHint = err.recoveryHint;
+            }
+            throw new BridgeError(
+              err.code,
+              `batch 第 ${i + 1} 步 (${opAction}) 失败，整批变更已原子中止（磁盘未修改）: ${err.message}`,
+              errOpts,
+            );
+          }
+          throw err;
+        }
+      }
+
+      const summaryPreview = stepResults.map((s) => s.action).join(" → ");
+      const res: MutationOutcome = {
+        summary: `batch(${stepResults.length} 步): ${summaryPreview}`,
+        details: {
+          stepCount: stepResults.length,
+          steps: stepResults,
+        },
+      };
+      if (mergedWarnings.length > 0) {
+        res.warnings = mergedWarnings;
+      }
+      return res;
+    });
+  }
+
+  // ── 需要 writeIntent 乐观锁保护的既有工程单项修改动作 ──
+
+  if (GUARDED_MUTATION_ACTIONS.has(action)) {
+    return executeGuardedMutation(runtime, params, (seq, a, extraEntries) =>
+      applyInMemoryMutation(runtime, action, seq, a, extraEntries),
+    );
+  }
+
+  throw new BridgeError("INVALID_ARGS", `v6_command 不支持 action: ${action}`, {
+    details: {
+      supportedActions: [
+        "create_project",
+        "compose_draft",
+        "batch",
+        ...Array.from(GUARDED_MUTATION_ACTIONS),
+        "import_score",
+        "export_score",
+        "import_template_voicebanks",
+        "configure_voicebank",
+        "rollback",
+      ],
+    },
+  });
+}
+
+/**
+ * 工程内单项内存修改核心调度器（供单项受保护命令与 batch 事务共享，零重复实现）。
+ */
+async function applyInMemoryMutation(
+  runtime: BridgeRuntime,
+  action: string,
+  seq: VprSequence,
+  a: Record<string, unknown>,
+  extraEntries: PreservedZipEntry[],
+): Promise<MutationOutcome> {
   if (action === "add_notes") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number" || !Array.isArray(a.notes) || a.notes.length === 0) {
         throw new BridgeError("INVALID_ARGS", "add_notes 需要 trackIndex 与非空 notes 数组。");
       }
@@ -672,11 +1065,9 @@ export async function handleCommand(
       }
 
       return { summary: `track#${a.trackIndex}/part#${partIndex} 追加 ${added} 个音符` };
-    });
   }
 
   if (action === "edit_notes") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number" || !Array.isArray(a.edits) || a.edits.length === 0) {
         throw new BridgeError("INVALID_ARGS", "edit_notes 需要 trackIndex 与非空 edits 数组。");
       }
@@ -722,11 +1113,9 @@ export async function handleCommand(
 
       notes.sort((x, y) => x.pos - y.pos);
       return { summary: `track#${a.trackIndex}/part#${partIndex} 编辑 ${a.edits.length} 个音符` };
-    });
   }
 
   if (action === "delete_notes") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number") {
         throw new BridgeError("INVALID_ARGS", "delete_notes 需要 trackIndex 参数。");
       }
@@ -756,11 +1145,9 @@ export async function handleCommand(
 
       const removed = beforeCount - part.notes.length;
       return { summary: `track#${a.trackIndex}/part#${partIndex} 删除 ${removed} 个音符` };
-    });
   }
 
   if (action === "set_lyrics") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number" || typeof a.text !== "string" || !a.text.trim()) {
         throw new BridgeError("INVALID_ARGS", "set_lyrics 需要 trackIndex 与非空 text 参数。");
       }
@@ -844,11 +1231,9 @@ export async function handleCommand(
         summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${aligned.length} 个音符歌词 (${prep.detectedLang})`,
         warnings,
       };
-    });
   }
 
   if (action === "set_voice") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number" || typeof a.voice !== "string" || !a.voice.trim()) {
         throw new BridgeError("INVALID_ARGS", "set_voice 需要 trackIndex 与 voice 参数。");
       }
@@ -897,70 +1282,64 @@ export async function handleCommand(
       return {
         summary: `track#${a.trackIndex} 切换声库为 ${resolved.name} (${resolved.compID})`,
       };
-    });
   }
 
   if (action === "set_midi_effects") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number" || !Array.isArray(a.effects) || a.effects.length === 0) {
         throw new BridgeError("INVALID_ARGS", "set_midi_effects 需要 trackIndex 与非空 effects 数组。");
       }
-      const partIndex = typeof a.partIndex === "number" ? a.partIndex : 0;
-      const { part } = getTargetPart(seq, a.trackIndex, partIndex);
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      assertWritableVocalTrack(track, a.trackIndex);
 
-      for (const rawEff of a.effects) {
-        const effInput = rawEff as {
-          id?: unknown;
-          isBypassed?: unknown;
-          parameters?: Record<string, number | string>;
-        };
-        if (typeof effInput.id !== "string" || !effInput.id.trim()) {
-          throw new BridgeError("INVALID_ARGS", "每个 effect 项必须提供非空 id（如 VoiceColor / Take / Breath / SingingSkill / RobotVoice）。");
+      const targetPartIndices = resolveTargetPartIndices(track, a.trackIndex, a.partIndex, false);
+      for (const pi of targetPartIndices) {
+        const part = track.parts[pi] as VprVocalPart;
+        for (const rawEff of a.effects) {
+          const effInput = rawEff as {
+            id?: unknown;
+            isBypassed?: unknown;
+            parameters?: Record<string, number | string>;
+          };
+          if (typeof effInput.id !== "string" || !effInput.id.trim()) {
+            throw new BridgeError("INVALID_ARGS", "每个 effect 项必须提供非空 id（如 VoiceColor / Take / Breath / SingingSkill / RobotVoice）。");
+          }
+          const patch: { isBypassed?: boolean; parameters?: Record<string, number | string> } = {};
+          if (typeof effInput.isBypassed === "boolean") patch.isBypassed = effInput.isBypassed;
+          if (effInput.parameters && typeof effInput.parameters === "object") {
+            patch.parameters = effInput.parameters;
+          }
+          upsertMidiEffect(part, effInput.id.trim(), patch);
         }
-        const patch: { isBypassed?: boolean; parameters?: Record<string, number | string> } = {};
-        if (typeof effInput.isBypassed === "boolean") patch.isBypassed = effInput.isBypassed;
-        if (effInput.parameters && typeof effInput.parameters === "object") {
-          patch.parameters = effInput.parameters;
-        }
-        upsertMidiEffect(part, effInput.id.trim(), patch);
       }
 
-      return { summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${a.effects.length} 项 midiEffects` };
-    });
+      return {
+        summary: `track#${a.trackIndex} (${targetPartIndices.length} Part) 更新 ${a.effects.length} 项 midiEffects`,
+        details: { affectedPartIndices: targetPartIndices },
+      };
   }
 
   if (action === "tune_ai_expression") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (typeof a.trackIndex !== "number") {
         throw new BridgeError("INVALID_ARGS", "tune_ai_expression 需要 trackIndex 参数。");
       }
-      const partIndex = typeof a.partIndex === "number" ? a.partIndex : 0;
-      const { track, part } = getTargetPart(seq, a.trackIndex, partIndex);
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      assertWritableVocalTrack(track, a.trackIndex);
       if (track.type !== TRACK_TYPE.AI) {
         throw new BridgeError("INVALID_ARGS", `轨道 #${a.trackIndex} 不是 VOCALOID:AI 轨 (type=2)，不支持 aiExp 调教。`);
       }
 
-      const allNotes = part.notes ?? [];
+      const hasBarRange = typeof a.barStart === "number" || typeof a.barEnd === "number";
+      const targetPartIndices = resolveTargetPartIndices(track, a.trackIndex, a.partIndex, hasBarRange);
       const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
-      const partOffset = part.pos ?? 0;
-
-      let targetNotes: VprNote[];
-      if (Array.isArray(a.noteIndices) && a.noteIndices.length > 0) {
-        targetNotes = [];
-        for (const rawIdx of a.noteIndices) {
-          if (typeof rawIdx === "number" && Number.isInteger(rawIdx) && allNotes[rawIdx]) {
-            targetNotes.push(allNotes[rawIdx]!);
-          }
-        }
-      } else {
-        const startTick = typeof a.barStart === "number" ? barToTick(a.barStart, timeSigs) : 0;
-        const endTick =
-          typeof a.barEnd === "number" ? barToTick(a.barEnd + 1, timeSigs) : Number.MAX_SAFE_INTEGER;
-        targetNotes = allNotes.filter((n) => {
-          const absPos = partOffset + n.pos;
-          return absPos >= startTick && absPos < endTick;
-        });
-      }
+      const startTick = typeof a.barStart === "number" ? barToTick(a.barStart, timeSigs) : 0;
+      const endTick =
+        typeof a.barEnd === "number" ? barToTick(a.barEnd + 1, timeSigs) : Number.MAX_SAFE_INTEGER;
 
       const tuneOpts: Parameters<typeof applyAiExpressionTuning>[2] = {};
       if (typeof a.preset === "string") tuneOpts.preset = a.preset as AiExpressionPresetName;
@@ -977,15 +1356,50 @@ export async function handleCommand(
         tuneOpts.applyPartEffectsFromPreset = a.applyPartEffectsFromPreset;
       }
 
-      const res = applyAiExpressionTuning(part, targetNotes, tuneOpts);
+      let totalModified = 0;
+      let presetApplied: string | null = null;
+      const touchedParts: number[] = [];
+
+      for (const pi of targetPartIndices) {
+        const part = track.parts[pi] as VprVocalPart;
+        const allNotes = part.notes ?? [];
+        const partOffset = part.pos ?? 0;
+
+        let targetNotes: VprNote[];
+        if (Array.isArray(a.noteIndices) && a.noteIndices.length > 0 && targetPartIndices.length === 1) {
+          targetNotes = [];
+          for (const rawIdx of a.noteIndices) {
+            if (typeof rawIdx === "number" && Number.isInteger(rawIdx) && allNotes[rawIdx]) {
+              targetNotes.push(allNotes[rawIdx]!);
+            }
+          }
+        } else {
+          targetNotes = allNotes.filter((n) => {
+            const absPos = partOffset + n.pos;
+            return absPos >= startTick && absPos < endTick;
+          });
+        }
+
+        if (targetNotes.length === 0 && targetPartIndices.length > 1) {
+          continue;
+        }
+        const res = applyAiExpressionTuning(part, targetNotes, tuneOpts);
+        totalModified += res.modifiedNoteCount;
+        if (res.presetApplied) presetApplied = res.presetApplied;
+        touchedParts.push(pi);
+      }
+
       return {
-        summary: `track#${a.trackIndex}/part#${partIndex} AI 表现力调教 ${res.modifiedNoteCount} 个音符${res.presetApplied ? ` (preset=${res.presetApplied})` : ""}`,
+        summary: `track#${a.trackIndex} (${touchedParts.length} Part) AI 表现力调教 ${totalModified} 个音符${presetApplied ? ` (preset=${presetApplied})` : ""}`,
+        details: {
+          affectedPartIndices: touchedParts,
+          modifiedNoteCount: totalModified,
+          presetApplied,
+        },
       };
-    });
   }
 
   if (action === "transform_curve") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (
         typeof a.trackIndex !== "number" ||
         typeof a.controllerName !== "string" ||
@@ -1060,11 +1474,9 @@ export async function handleCommand(
       return {
         summary: `track#${a.trackIndex}/part#${partIndex} 曲线 ${a.controllerName.trim()} (${a.mode}) [${rangeStart}, ${rangeEnd}]: ${res.beforeInRange}→${res.afterInRange} 点`,
       };
-    });
   }
 
   if (action === "generate_harmony") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (
         typeof a.sourceTrackIndex !== "number" ||
         typeof a.key !== "string" ||
@@ -1073,14 +1485,27 @@ export async function handleCommand(
       ) {
         throw new BridgeError("INVALID_ARGS", "generate_harmony 需要 sourceTrackIndex、key 与 interval 参数。");
       }
-      const sourcePartIndex = typeof a.sourcePartIndex === "number" ? a.sourcePartIndex : 0;
-      const { part: sourcePart } = getTargetPart(seq, a.sourceTrackIndex, sourcePartIndex);
+      const srcTrack = seq.tracks[a.sourceTrackIndex];
+      if (!srcTrack) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.sourceTrackIndex}`);
+      }
+      assertWritableVocalTrack(srcTrack, a.sourceTrackIndex);
 
-      let voiceCompID = sourcePart.aiVoice?.compID ?? sourcePart.voice?.compID ?? "";
+      const hasBarRange = typeof a.barStart === "number" || typeof a.barEnd === "number";
+      const sourcePartIndices = resolveTargetPartIndices(
+        srcTrack,
+        a.sourceTrackIndex,
+        a.sourcePartIndex,
+        hasBarRange,
+      );
+      const sourceParts = sourcePartIndices.map((pi) => srcTrack.parts[pi] as VprVocalPart);
+      const primarySourcePart = sourceParts[0]!;
+
+      let voiceCompID = primarySourcePart.aiVoice?.compID ?? primarySourcePart.voice?.compID ?? "";
       let voiceName =
         seq.voices.find((v) => v.compID === voiceCompID)?.name || voiceCompID;
       let langIDs =
-        sourcePart.aiVoice?.langIDs.map((l) => l.langID) ?? [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
+        primarySourcePart.aiVoice?.langIDs.map((l) => l.langID) ?? [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
 
       if (typeof a.voice === "string" && a.voice.trim()) {
         const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
@@ -1098,8 +1523,8 @@ export async function handleCommand(
       ensureVoiceDeclared(seq, voiceCompID, voiceName);
 
       const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
-      const hOpts: Parameters<typeof buildHarmonyAiTrack>[0] = {
-        sourcePart,
+      const hOpts: Parameters<typeof buildHarmonyAiTrackFromParts>[0] = {
+        sourceParts,
         key: a.key.trim(),
         interval: a.interval as HarmonyIntervalType,
         voiceCompID,
@@ -1111,17 +1536,484 @@ export async function handleCommand(
       if (typeof a.barEnd === "number") hOpts.rangeEndTick = barToTick(a.barEnd + 1, timeSigs);
       if (typeof a.velocityScale === "number") hOpts.velocityScale = a.velocityScale;
 
-      const built = buildHarmonyAiTrack(hOpts);
+      const built = buildHarmonyAiTrackFromParts(hOpts);
       seq.tracks.push(built.track);
 
       return {
-        summary: `基于 track#${a.sourceTrackIndex} 生成和声 AI 轨「${built.track.name}」(${built.noteCount} 音符, ${a.key} ${built.scaleUsed})`,
+        summary: `基于 track#${a.sourceTrackIndex} 生成和声 AI 轨「${built.track.name}」(${built.partCount} Part, ${built.noteCount} 音符, ${a.key} ${built.scaleUsed})`,
+        details: {
+          newTrackIndex: seq.tracks.length - 1,
+          partCount: built.partCount,
+          noteCount: built.noteCount,
+          scaleUsed: built.scaleUsed,
+        },
       };
-    });
+  }
+
+  // ── P0-1：音频轨导入、删除清理与轨道混音控制 ──
+
+  if (action === "add_audio_track") {
+      const wavPath = typeof a.wavPath === "string" ? a.wavPath.trim() : "";
+      if (!wavPath) {
+        throw new BridgeError("INVALID_ARGS", "add_audio_track 需要非空的 wavPath 参数。");
+      }
+      const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
+      const pos =
+        typeof a.pos === "number"
+          ? Math.max(0, Math.round(a.pos))
+          : typeof a.barStart === "number"
+            ? barToTick(a.barStart, timeSigs)
+            : 0;
+
+      const buildOpts: Parameters<typeof buildAudioTrackAndAsset>[1] = {
+        pos,
+        targetSampleRate:
+          typeof a.targetSampleRate === "number"
+            ? a.targetSampleRate
+            : seq.masterTrack?.samplingRate ?? 44100,
+      };
+      if (typeof a.trackName === "string" && a.trackName.trim()) buildOpts.trackName = a.trackName.trim();
+      if (typeof a.partName === "string" && a.partName.trim()) buildOpts.partName = a.partName.trim();
+      if (typeof a.volumeDb === "number") buildOpts.volumeDb = a.volumeDb;
+      if (typeof a.volumeRaw === "number") buildOpts.volumeRaw = a.volumeRaw;
+      if (typeof a.panpot === "number") buildOpts.panpot = a.panpot;
+      if (typeof a.isMuted === "boolean") buildOpts.isMuted = a.isMuted;
+      if (typeof a.isSoloMode === "boolean") buildOpts.isSoloMode = a.isSoloMode;
+      if (typeof a.antiClipping === "boolean") buildOpts.antiClipping = a.antiClipping;
+      if (typeof a.normalizeCeilingDb === "number") buildOpts.normalizeCeilingDb = a.normalizeCeilingDb;
+
+      const built = await buildAudioTrackAndAsset(wavPath, buildOpts);
+      seq.tracks.push(built.track);
+      extraEntries.push(built.assetEntry);
+
+      const warnings: string[] = [];
+      if (built.audioInfo.antiClippingApplied) {
+        warnings.push(
+          `源音频峰值达 ${built.audioInfo.peakBefore} (>0 dBFS)，已自动执行防削波缩放 (gain=${built.audioInfo.gainApplied}) 转为 16-bit PCM。`,
+        );
+      }
+      if (built.audioInfo.resampled) {
+        warnings.push(
+          `源采样率 ${built.audioInfo.sourceSampleRate} Hz 已重采样对齐至工程 ${built.audioInfo.targetSampleRate} Hz。`,
+        );
+      }
+
+      return {
+        summary: `新增音频轨 #${seq.tracks.length - 1}「${built.track.name}」(${built.audioInfo.originalName}, ${(built.audioInfo.durationMs / 1000).toFixed(2)}s)`,
+        warnings,
+        details: {
+          newTrackIndex: seq.tracks.length - 1,
+          assetPath: built.assetEntry.name,
+          audioInfo: built.audioInfo,
+        },
+      };
+  }
+
+  if (action === "remove_audio_track") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "remove_audio_track 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      if (track.type !== TRACK_TYPE.AUDIO) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          `轨道 #${a.trackIndex} (${track.name}) 不是音频轨 (type=1)；如需删除人声轨请使用 delete_track。`,
+        );
+      }
+      const removedName = track.name;
+      seq.tracks.splice(a.trackIndex, 1);
+      const prunedAssets = pruneOrphanAudioAssets(seq, extraEntries);
+
+      return {
+        summary: `删除音频轨 #${a.trackIndex}「${removedName}」并清理 ${prunedAssets.length} 个孤立音频文件`,
+        details: {
+          removedTrackIndex: a.trackIndex,
+          removedTrackName: removedName,
+          prunedAssets,
+        },
+      };
+  }
+
+  if (action === "set_track_mix") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "set_track_mix 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      const patch: Parameters<typeof applyTrackMix>[1] = {};
+      if (typeof a.volumeDb === "number") patch.volumeDb = a.volumeDb;
+      if (typeof a.volumeRaw === "number") patch.volumeRaw = a.volumeRaw;
+      if (typeof a.panpot === "number") patch.panpot = a.panpot;
+      if (typeof a.isMuted === "boolean") patch.isMuted = a.isMuted;
+      if (typeof a.isSoloMode === "boolean") patch.isSoloMode = a.isSoloMode;
+      if (typeof a.name === "string") patch.name = a.name;
+
+      if (Object.keys(patch).length === 0) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          "set_track_mix 至少需要提供 volumeDb / volumeRaw / panpot / isMuted / isSoloMode / name 之一。",
+        );
+      }
+
+      const applied = applyTrackMix(track, patch);
+      return {
+        summary: `更新轨道 #${a.trackIndex}「${applied.name}」混音状态 (vol=${applied.volumeDb}dB, pan=${applied.panpot}, mute=${applied.isMuted}, solo=${applied.isSoloMode})`,
+        details: { trackIndex: a.trackIndex, mix: applied },
+      };
+  }
+
+  // ── P0-3：轨道 / Part / Style / 移调结构级管理 ──
+
+  if (action === "add_track") {
+      const trackType = a.trackType === 0 ? TRACK_TYPE.CLASSIC : TRACK_TYPE.AI;
+      const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
+        includeUnindexedBuiltins: false,
+      });
+      const resolved = resolveVoicebank(
+        voicebanks,
+        typeof a.voice === "string" ? a.voice : seq.voices?.[0]?.compID,
+      );
+      const langIDs =
+        Array.isArray(a.langIDs) && a.langIDs.length > 0
+          ? a.langIDs.filter((n): n is number => typeof n === "number")
+          : resolved.langIDs;
+
+      ensureVoiceDeclared(seq, resolved.compID, resolved.name);
+
+      const cachedStyles = await readLocalStylePresets(runtime.config.voicebankCachePath);
+      const style =
+        typeof a.styleName === "string" || typeof a.stylePresetID === "string"
+          ? resolveStylePreset(
+              typeof a.styleName === "string" ? a.styleName : undefined,
+              typeof a.stylePresetID === "string" ? a.stylePresetID : undefined,
+              { cachedStyles, voiceCompID: resolved.compID },
+            )
+          : {
+              styleName: "No Effect",
+              stylePresetID: "0c29827a-4289-495d-94d2-e23602d346c6",
+              source: "builtin" as const,
+            };
+
+      const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
+      const barTicks = getBarDurationTicks(timeSigs[0]?.numer ?? 4, timeSigs[0]?.denom ?? 4);
+      const partDuration =
+        typeof a.partDurationBars === "number"
+          ? Math.max(barTicks, Math.round(a.partDurationBars * barTicks))
+          : barTicks * 8;
+
+      const trackName =
+        typeof a.trackName === "string" && a.trackName.trim()
+          ? a.trackName.trim()
+          : trackType === TRACK_TYPE.AI
+            ? `AI Vocal ${seq.tracks.length + 1}`
+            : `Vocal ${seq.tracks.length + 1}`;
+
+      const part: VprVocalPart =
+        trackType === TRACK_TYPE.AI
+          ? {
+              name: typeof a.partName === "string" && a.partName.trim() ? a.partName.trim() : "Part 1",
+              pos: 0,
+              duration: partDuration,
+              styleName: style.styleName,
+              stylePresetID: style.stylePresetID,
+              aiVoice: {
+                compID: resolved.compID,
+                langIDs: langIDs.map((langID) => ({ langID })),
+              },
+              midiEffects:
+                Boolean(a.applyMidiEffects) && style.midiEffects && style.midiEffects.length > 0
+                  ? structuredClone(style.midiEffects)
+                  : createDefaultAiMidiEffects(),
+              notes: [],
+            }
+          : {
+              name: typeof a.partName === "string" && a.partName.trim() ? a.partName.trim() : "Part 1",
+              pos: 0,
+              duration: partDuration,
+              styleName: style.styleName,
+              voice: {
+                compID: resolved.compID,
+                langID: langIDs[0] ?? LANG_ID.JAPANESE,
+              },
+              midiEffects: [],
+              controllers: [],
+              notes: [],
+            };
+
+      seq.tracks.push({
+        type: trackType,
+        name: trackName,
+        color: seq.tracks.length % 8,
+        busNo: 0,
+        isFolded: false,
+        height: 0.0,
+        volume: { isFolded: true, height: 40.0, events: [{ pos: 0, value: 0 }] },
+        panpot: { isFolded: true, height: 40.0, events: [{ pos: 0, value: 0 }] },
+        isMuted: false,
+        isSoloMode: false,
+        lastScrollPositionNoteNumber: 64,
+        parts: [part],
+      });
+
+      return {
+        summary: `新增人声轨 #${seq.tracks.length - 1}「${trackName}」(type=${trackType}, voice=${resolved.name})`,
+        details: {
+          newTrackIndex: seq.tracks.length - 1,
+          trackName,
+          trackType,
+          voice: resolved,
+          style,
+        },
+      };
+  }
+
+  if (action === "delete_track") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "delete_track 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      if (seq.tracks.length <= 1) {
+        throw new BridgeError("INVALID_ARGS", "工程至少需保留 1 条轨道，不能删除最后一条轨道。");
+      }
+      const removedName = track.name;
+      const removedType = track.type;
+      seq.tracks.splice(a.trackIndex, 1);
+      const prunedAssets =
+        removedType === TRACK_TYPE.AUDIO ? pruneOrphanAudioAssets(seq, extraEntries) : [];
+
+      return {
+        summary: `删除轨道 #${a.trackIndex}「${removedName}」(type=${removedType})${prunedAssets.length > 0 ? ` 并清理 ${prunedAssets.length} 个孤立音频` : ""}`,
+        details: {
+          removedTrackIndex: a.trackIndex,
+          removedTrackName: removedName,
+          removedTrackType: removedType,
+          prunedAssets,
+        },
+      };
+  }
+
+  if (action === "create_part") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "create_part 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      const opts: Parameters<typeof createVocalPartInTrack>[3] = {
+        cachedStyles: await readLocalStylePresets(runtime.config.voicebankCachePath),
+      };
+      if (typeof a.name === "string") opts.name = a.name;
+      if (typeof a.pos === "number") opts.pos = a.pos;
+      if (typeof a.barStart === "number") opts.barStart = a.barStart;
+      if (typeof a.duration === "number") opts.duration = a.duration;
+      if (typeof a.durationBars === "number") opts.durationBars = a.durationBars;
+      if (typeof a.styleName === "string") opts.styleName = a.styleName;
+      if (typeof a.stylePresetID === "string") opts.stylePresetID = a.stylePresetID;
+      if (typeof a.applyMidiEffects === "boolean") opts.applyStyleMidiEffects = a.applyMidiEffects;
+      if (typeof a.voice === "string" && a.voice.trim()) {
+        const vbs = await discoverVoicebanks(runtime.config.voicebankCachePath, {
+          includeUnindexedBuiltins: false,
+        });
+        const resolved = resolveVoicebank(vbs, a.voice);
+        ensureVoiceDeclared(seq, resolved.compID, resolved.name);
+        opts.voiceCompID = resolved.compID;
+        opts.langIDs = resolved.langIDs;
+      }
+
+      const created = createVocalPartInTrack(seq, track, a.trackIndex, opts);
+      return {
+        summary: `track#${a.trackIndex} 新建 Part #${created.partIndex}「${created.part.name ?? ""}」[${created.part.pos}, ${created.part.pos + created.part.duration})`,
+        details: {
+          trackIndex: a.trackIndex,
+          partIndex: created.partIndex,
+          name: created.part.name ?? "",
+          pos: created.part.pos,
+          duration: created.part.duration,
+        },
+      };
+  }
+
+  if (action === "rename_part") {
+      if (
+        typeof a.trackIndex !== "number" ||
+        !Number.isInteger(a.trackIndex) ||
+        typeof a.partIndex !== "number" ||
+        !Number.isInteger(a.partIndex) ||
+        typeof a.name !== "string" ||
+        !a.name.trim()
+      ) {
+        throw new BridgeError("INVALID_ARGS", "rename_part 需要整数 trackIndex、partIndex 与非空 name 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      const part = track.parts[a.partIndex];
+      if (!part) {
+        throw new BridgeError("TARGET_NOT_FOUND", `轨道 #${a.trackIndex} 中找不到 Part #${a.partIndex}`);
+      }
+      const oldName = typeof part.name === "string" ? part.name : "";
+      part.name = a.name.trim();
+      return {
+        summary: `track#${a.trackIndex}/part#${a.partIndex} 重命名「${oldName}」→「${part.name}」`,
+        details: { trackIndex: a.trackIndex, partIndex: a.partIndex, oldName, newName: part.name },
+      };
+  }
+
+  if (action === "split_part") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "split_part 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      const partIndex = typeof a.partIndex === "number" ? a.partIndex : 0;
+      const splitOpts: Parameters<typeof splitVocalPartInTrack>[4] = {};
+      if (typeof a.splitTick === "number") splitOpts.splitTick = a.splitTick;
+      if (typeof a.splitBar === "number") splitOpts.splitBar = a.splitBar;
+      if (typeof a.leftName === "string") splitOpts.leftName = a.leftName;
+      if (typeof a.rightName === "string") splitOpts.rightName = a.rightName;
+      if (typeof a.trimCrossingNotes === "boolean") splitOpts.trimCrossingNotes = a.trimCrossingNotes;
+
+      const res = splitVocalPartInTrack(seq, track, a.trackIndex, partIndex, splitOpts);
+      return {
+        summary: `track#${a.trackIndex}/part#${partIndex} 于 tick ${res.splitAbsTick} 拆分为 #${res.leftPartIndex}(${res.leftNoteCount} 音符) 与 #${res.rightPartIndex}(${res.rightNoteCount} 音符)`,
+        details: res,
+      };
+  }
+
+  if (action === "delete_part") {
+      if (
+        typeof a.trackIndex !== "number" ||
+        !Number.isInteger(a.trackIndex) ||
+        typeof a.partIndex !== "number" ||
+        !Number.isInteger(a.partIndex)
+      ) {
+        throw new BridgeError("INVALID_ARGS", "delete_part 需要整数 trackIndex 与 partIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      assertWritableVocalTrack(track, a.trackIndex);
+      const part = track.parts[a.partIndex];
+      if (!part) {
+        throw new BridgeError("TARGET_NOT_FOUND", `轨道 #${a.trackIndex} 中找不到 Part #${a.partIndex}`);
+      }
+      const removedName = typeof part.name === "string" ? part.name : "";
+      track.parts.splice(a.partIndex, 1);
+      return {
+        summary: `track#${a.trackIndex} 删除 Part #${a.partIndex}「${removedName}」`,
+        details: { trackIndex: a.trackIndex, removedPartIndex: a.partIndex, removedName },
+      };
+  }
+
+  if (action === "set_style") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex)) {
+        throw new BridgeError("INVALID_ARGS", "set_style 需要整数 trackIndex 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      assertWritableVocalTrack(track, a.trackIndex);
+
+      // 省略 partIndex 时默认应用到该轨全部 Part
+      const partIndexArg = a.partIndex === undefined ? "all" : a.partIndex;
+      const targetPartIndices = resolveTargetPartIndices(track, a.trackIndex, partIndexArg, false);
+      const firstPart = track.parts[targetPartIndices[0]!] as VprVocalPart | undefined;
+      const trackVoiceCompID = firstPart?.aiVoice?.compID ?? firstPart?.voice?.compID;
+      const cachedStyles = await readLocalStylePresets(runtime.config.voicebankCachePath);
+
+      const resolveOpts: Parameters<typeof resolveStylePreset>[2] = { cachedStyles };
+      if (trackVoiceCompID) resolveOpts.voiceCompID = trackVoiceCompID;
+
+      const resolvedStyle = resolveStylePreset(
+        typeof a.styleName === "string" ? a.styleName : undefined,
+        typeof a.stylePresetID === "string" ? a.stylePresetID : undefined,
+        resolveOpts,
+      );
+      const applyMidiEffects = Boolean(a.applyMidiEffects);
+      const hasCachedMidiEffects = Boolean(
+        resolvedStyle.midiEffects && resolvedStyle.midiEffects.length > 0,
+      );
+      const midiEffectsApplied = applyMidiEffects && hasCachedMidiEffects;
+
+      for (const pi of targetPartIndices) {
+        const part = track.parts[pi] as VprVocalPart;
+        part.styleName = resolvedStyle.styleName;
+        part.stylePresetID = resolvedStyle.stylePresetID;
+        if (midiEffectsApplied && resolvedStyle.midiEffects) {
+          part.midiEffects = structuredClone(resolvedStyle.midiEffects);
+        }
+      }
+
+      return {
+        summary: `track#${a.trackIndex} (${targetPartIndices.length} Part) 切换 Style 为「${resolvedStyle.styleName}」${midiEffectsApplied ? "（同步套用 midiEffects）" : ""}`,
+        details: {
+          trackIndex: a.trackIndex,
+          affectedPartIndices: targetPartIndices,
+          style: {
+            styleName: resolvedStyle.styleName,
+            stylePresetID: resolvedStyle.stylePresetID,
+            source: resolvedStyle.source,
+          },
+          hasCachedMidiEffects,
+          midiEffectsApplied,
+        },
+      };
+  }
+
+  if (action === "transpose") {
+      if (typeof a.trackIndex !== "number" || !Number.isInteger(a.trackIndex) || typeof a.semitones !== "number") {
+        throw new BridgeError("INVALID_ARGS", "transpose 需要整数 trackIndex 与非零数字 semitones 参数。");
+      }
+      const track = seq.tracks[a.trackIndex];
+      if (!track) {
+        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.trackIndex}`);
+      }
+      assertWritableVocalTrack(track, a.trackIndex);
+
+      const hasBarRange = typeof a.barStart === "number" || typeof a.barEnd === "number";
+      // 省略 partIndex 且无 noteIndices 时默认作用于整轨全部 Part，方便整首歌一键移调
+      const partIndexArg =
+        a.partIndex !== undefined
+          ? a.partIndex
+          : Array.isArray(a.noteIndices) && a.noteIndices.length > 0
+            ? 0
+            : "all";
+      const targetPartIndices = resolveTargetPartIndices(track, a.trackIndex, partIndexArg, hasBarRange);
+
+      const tOpts: Parameters<typeof transposeTrackParts>[3] = {
+        semitones: a.semitones,
+      };
+      if (typeof a.barStart === "number") tOpts.barStart = a.barStart;
+      if (typeof a.barEnd === "number") tOpts.barEnd = a.barEnd;
+      if (Array.isArray(a.noteIndices)) {
+        tOpts.noteIndices = a.noteIndices.filter(
+          (n): n is number => typeof n === "number" && Number.isInteger(n),
+        );
+      }
+
+      const res = transposeTrackParts(seq, track, targetPartIndices, tOpts);
+      const sign = res.semitones > 0 ? `+${res.semitones}` : `${res.semitones}`;
+      return {
+        summary: `track#${a.trackIndex} 移调 ${sign} 半音 (${res.modifiedNoteCount} 音符, ${res.beforeRange ?? "-"} → ${res.afterRange ?? "-"})`,
+        details: { ...res },
+      };
   }
 
   if (action === "set_controllers") {
-    return executeGuardedMutation(runtime, params, async (seq, a) => {
       if (
         typeof a.trackIndex !== "number" ||
         typeof a.controllerName !== "string" ||
@@ -1175,29 +2067,7 @@ export async function handleCommand(
       return {
         summary: `track#${a.trackIndex}/part#${partIndex} 局部更新控制器 ${name} [${rangeStart}, ${rangeEnd}]`,
       };
-    });
   }
 
-  throw new BridgeError("INVALID_ARGS", `v6_command 不支持 action: ${action}`, {
-    details: {
-      supportedActions: [
-        "create_project",
-        "compose_draft",
-        "add_notes",
-        "edit_notes",
-        "delete_notes",
-        "set_lyrics",
-        "set_voice",
-        "set_midi_effects",
-        "set_controllers",
-        "tune_ai_expression",
-        "transform_curve",
-        "import_score",
-        "export_score",
-        "generate_harmony",
-        "import_template_voicebanks",
-        "rollback",
-      ],
-    },
-  });
+  throw new BridgeError("INVALID_ARGS", `不支持的工程内修改动作: ${action}`);
 }

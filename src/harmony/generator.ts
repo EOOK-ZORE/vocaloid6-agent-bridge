@@ -90,12 +90,28 @@ const INTERVAL_TO_DEGREE: Record<HarmonyIntervalType, number> = {
   octave_below: -7,
 };
 
+export interface GenerateHarmonyMultiPartOptions {
+  sourceParts: VprVocalPart[];
+  key: string;
+  scale?: "major" | "minor";
+  interval: HarmonyIntervalType;
+  voiceCompID: string;
+  langIDs: number[];
+  trackName?: string;
+  rangeStartTick?: number;
+  rangeEndTick?: number;
+  velocityScale?: number;
+  minMidi?: number;
+  maxMidi?: number;
+}
+
 /**
- * 基于主唱 Part 生成自然调内和声 AI 轨（柔和力度与克制 aiExp，不抢主唱）。
+ * 基于主唱的一个或多个 Part 生成结构对齐的自然调内和声 AI 轨（柔和力度与克制 aiExp，不抢主唱）。
  */
-export function buildHarmonyAiTrack(opts: GenerateHarmonyTrackOptions): {
+export function buildHarmonyAiTrackFromParts(opts: GenerateHarmonyMultiPartOptions): {
   track: VprTrack;
   noteCount: number;
+  partCount: number;
   scaleUsed: "major" | "minor";
 } {
   const { rootOffset, inferredMinor } = resolveKeyOffset(opts.key);
@@ -105,62 +121,97 @@ export function buildHarmonyAiTrack(opts: GenerateHarmonyTrackOptions): {
     throw new BridgeError("INVALID_ARGS", `不支持的和声类型: ${String(opts.interval)}`);
   }
 
-  const srcNotes = Array.isArray(opts.sourcePart.notes) ? opts.sourcePart.notes : [];
-  const partOffset = opts.sourcePart.pos ?? 0;
   const startTick = opts.rangeStartTick ?? 0;
   const endTick = opts.rangeEndTick ?? Number.MAX_SAFE_INTEGER;
   const velScale = opts.velocityScale ?? 0.82;
   const minMidi = opts.minMidi ?? 48;
   const maxMidi = opts.maxMidi ?? 81;
+  const langList =
+    opts.langIDs.length > 0
+      ? opts.langIDs
+      : [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
 
-  const harmonyNotes: VprNote[] = [];
-  for (const n of srcNotes) {
-    const absPos = partOffset + n.pos;
-    if (absPos < startTick || absPos >= endTick) continue;
+  const makeHarmonyMidiEffects = () => {
+    const midiEffects = createDefaultAiMidiEffects();
+    const vc = midiEffects.find((e) => e.id === "VoiceColor");
+    if (vc) {
+      vc.isBypassed = false;
+      const airParam = vc.parameters.find((p) => p.name === "S5Air");
+      if (airParam) airParam.value = 15;
+    }
+    return midiEffects;
+  };
 
-    const harmonyPitch =
-      opts.interval === "octave_above"
-        ? Math.min(maxMidi, n.number + 12)
-        : opts.interval === "octave_below"
-          ? Math.max(minMidi, n.number - 12)
-          : shiftDiatonicPitch(n.number, rootOffset, scaleUsed, degreeDelta, minMidi, maxMidi);
+  const harmonyParts: VprVocalPart[] = [];
+  let totalNoteCount = 0;
 
-    const safePh =
-      typeof n.phoneme === "string" && n.phoneme.trim().length > 0
-        ? n.phoneme.trim()
-        : SAFE_G2PA_PLACEHOLDER_PHONEME;
+  for (const sourcePart of opts.sourceParts) {
+    const srcNotes = Array.isArray(sourcePart.notes) ? sourcePart.notes : [];
+    const partOffset = sourcePart.pos ?? 0;
+    const harmonyNotes: VprNote[] = [];
 
-    harmonyNotes.push(
-      buildVprNote({
-        pos: n.pos,
-        duration: n.duration,
-        number: harmonyPitch,
-        velocity: Math.max(24, Math.min(110, Math.round((n.velocity ?? 64) * velScale))),
-        lyric: n.lyric,
-        phoneme: safePh,
-        isProtected: n.isProtected,
-        langID: n.langID ?? opts.sourcePart.voice?.langID ?? LANG_ID.JAPANESE,
-        isAiVibratoEnabled: false,
-        aiExp: {
-          ...createDefaultAiExp(),
-          amplitudeWhole: 0.42,
-          vibratoLeadingDepth: 0.35,
-          vibratoFollowingDepth: 0.35,
-        },
-        isAiTrack: true,
-      }),
-    );
+    for (const n of srcNotes) {
+      const absPos = partOffset + n.pos;
+      if (absPos < startTick || absPos >= endTick) continue;
+
+      const harmonyPitch =
+        opts.interval === "octave_above"
+          ? Math.min(maxMidi, n.number + 12)
+          : opts.interval === "octave_below"
+            ? Math.max(minMidi, n.number - 12)
+            : shiftDiatonicPitch(n.number, rootOffset, scaleUsed, degreeDelta, minMidi, maxMidi);
+
+      const safePh =
+        typeof n.phoneme === "string" && n.phoneme.trim().length > 0
+          ? n.phoneme.trim()
+          : SAFE_G2PA_PLACEHOLDER_PHONEME;
+
+      harmonyNotes.push(
+        buildVprNote({
+          pos: n.pos,
+          duration: n.duration,
+          number: harmonyPitch,
+          velocity: Math.max(24, Math.min(110, Math.round((n.velocity ?? 64) * velScale))),
+          lyric: n.lyric,
+          phoneme: safePh,
+          isProtected: n.isProtected,
+          langID: n.langID ?? sourcePart.voice?.langID ?? LANG_ID.JAPANESE,
+          isAiVibratoEnabled: false,
+          aiExp: {
+            ...createDefaultAiExp(),
+            amplitudeWhole: 0.42,
+            vibratoLeadingDepth: 0.35,
+            vibratoFollowingDepth: 0.35,
+          },
+          isAiTrack: true,
+        }),
+      );
+    }
+
+    // 单 Part 模式即使筛选结果为空也保留结构壳；多 Part 模式下跳过无命中音符的段落
+    if (harmonyNotes.length === 0 && opts.sourceParts.length > 1) {
+      continue;
+    }
+
+    totalNoteCount += harmonyNotes.length;
+    const hPart: VprVocalPart = {
+      pos: partOffset,
+      duration: sourcePart.duration,
+      styleName: sourcePart.styleName ?? "No Effect",
+      stylePresetID: sourcePart.stylePresetID ?? "0c29827a-4289-495d-94d2-e23602d346c6",
+      aiVoice: {
+        compID: opts.voiceCompID,
+        langIDs: langList.map((langID) => ({ langID })),
+      },
+      midiEffects: makeHarmonyMidiEffects(),
+      notes: harmonyNotes,
+    };
+    if (typeof sourcePart.name === "string" && sourcePart.name.trim().length > 0) {
+      hPart.name = sourcePart.name.trim();
+    }
+    harmonyParts.push(hPart);
   }
 
-  const midiEffects = createDefaultAiMidiEffects();
-  const vc = midiEffects.find((e) => e.id === "VoiceColor");
-  if (vc) {
-    vc.isBypassed = false;
-    const airParam = vc.parameters.find((p) => p.name === "S5Air");
-    if (airParam) airParam.value = 15;
-  }
-
-  const langList = opts.langIDs.length > 0 ? opts.langIDs : [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
   const track: VprTrack = {
     type: TRACK_TYPE.AI,
     name: opts.trackName ?? `Harmony (${opts.interval})`,
@@ -181,25 +232,33 @@ export function buildHarmonyAiTrack(opts: GenerateHarmonyTrackOptions): {
     isMuted: false,
     isSoloMode: false,
     lastScrollPositionNoteNumber: 64,
-    parts: [
-      {
-        pos: opts.sourcePart.pos ?? 0,
-        duration: opts.sourcePart.duration,
-        styleName: "No Effect",
-        stylePresetID: "0c29827a-4289-495d-94d2-e23602d346c6",
-        aiVoice: {
-          compID: opts.voiceCompID,
-          langIDs: langList.map((langID) => ({ langID })),
-        },
-        midiEffects,
-        notes: harmonyNotes,
-      },
-    ],
+    parts: harmonyParts,
   };
 
   return {
     track,
-    noteCount: harmonyNotes.length,
+    noteCount: totalNoteCount,
+    partCount: harmonyParts.length,
     scaleUsed,
+  };
+}
+
+/**
+ * 基于单个主唱 Part 生成自然调内和声 AI 轨（向后兼容旧签名）。
+ */
+export function buildHarmonyAiTrack(opts: GenerateHarmonyTrackOptions): {
+  track: VprTrack;
+  noteCount: number;
+  scaleUsed: "major" | "minor";
+} {
+  const { sourcePart, ...rest } = opts;
+  const res = buildHarmonyAiTrackFromParts({
+    ...rest,
+    sourceParts: [sourcePart],
+  });
+  return {
+    track: res.track,
+    noteCount: res.noteCount,
+    scaleUsed: res.scaleUsed,
   };
 }

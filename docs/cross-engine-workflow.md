@@ -9,32 +9,37 @@
 | 实时选区精修、边放边调、原生 Undo 试验旋律 | **SynthV Studio 2 Pro** (`synthv-agent-bridge`) | 官方持久化 Lua API，支持读取鼠标选区、控制视口与实时播放 |
 | 调用 VOCALOID6 独占 AI 声库（如 `asa`、`AI_NurseRobot_TypeT`、内置 AI 声库）、结构化快速起稿、干声客观质检 | **VOCALOID6 Editor** (`vocaloid6-agent-bridge`) | 直接读写 `.vpr` 6.5.1 AI 轨、自动声库发现、三语混唱、BS.1770 与 F0/时值深度质检 |
 
-## 2. 方向 A：SynthV → VOCALOID6（精修旋律转 V6 独占声库演唱）
+## 2. 方向 A：SynthV → VOCALOID6（直接导入原生 `.svp` 或曲谱转 V6 独占声库演唱）
 
-1. 在 Synthesizer V 中打磨完旋律与基础歌词后，通过菜单导出标准曲谱（`.mid` 或 `.musicxml`）。
-2. 在本桥接服务中先只读体检曲谱：
+### 推荐方式：直接导入原生 `.svp`（保留分段、自定义发音与关联伴奏）
+1. 先只读体检 `.svp` 工程，确认轨道、分段、自定义音素与关联音频轨：
    ```json
    // v6_query
    {
      "action": "inspect_score",
-     "args": { "scorePath": "D:/songs/chorus_from_sv.mid" }
+     "args": { "scorePath": "D:/songs/chorus_from_sv.svp" }
    }
    ```
-3. 确认推荐轨道、音域与复音状态后安全导入为 VOCALOID:AI 轨：
+2. 一键导入为 VOCALOID:AI 轨（保留各段落为命名 Part、自动迁移安全自定义音素并可选防削波导入关联伴奏轨）：
    ```json
    // v6_command
    {
      "action": "import_score",
      "args": {
-       "scorePath": "D:/songs/chorus_from_sv.mid",
+       "scorePath": "D:/songs/chorus_from_sv.svp",
        "projectPath": "D:/songs/chorus_v6.vpr",
        "voice": "NurseRobot",
-       "monophonicStrategy": "highest",
+       "styleName": "NurseRobot_TT Default",
+       "preserveGroups": true,
+       "importAudioTracks": true,
        "defaultLangID": 0
      }
    }
    ```
-4. 视语种调用 `v6_command(set_lyrics)` 做日文假名 / 英文多音节 / 中文拼音适配，再用 `tune_ai_expression` 与 `generate_harmony` 完成 V6 AI 专属润色。
+
+### 备选方式：通过标准 MIDI / MusicXML 导入
+1. 在 Synthesizer V 中导出标准曲谱（`.mid` 或 `.musicxml`），同样可先 `inspect_score` 再调用 `import_score`。
+2. 视语种调用 `v6_command(set_lyrics)`、`set_style`、`transpose`、`tune_ai_expression`（支持 `partIndex: "all"` 跨多段）与 `generate_harmony`（支持 `sourcePartIndex: "all"` 保留分段和声）完成 V6 AI 专属润色。
 
 ## 3. 方向 B：VOCALOID6 → SynthV（V6 起稿/和声转入 SynthV 对比或合唱）
 

@@ -1,3 +1,5 @@
+import type { VprMidiEffect } from "./vpr.js";
+
 /**
  * vocaloid6-agent-bridge 统一协议、错误码、上下文指纹与快照类型。
  */
@@ -75,6 +77,15 @@ export interface ContextTokenPayload {
   issuedAt: string;
 }
 
+export type SnapshotFormat = "full_vpr" | "json_delta";
+
+export interface SnapshotAssetRef {
+  name: string;
+  dir: boolean;
+  sha256: string;
+  sizeBytes: number;
+}
+
 export interface SnapshotRecord {
   snapshotId: string;
   projectPath: string;
@@ -85,6 +96,16 @@ export interface SnapshotRecord {
   summary: string;
   beforeSha256: string;
   afterSha256?: string;
+  /** 快照格式：full_vpr（完整 .vpr 拷贝）或 json_delta（轻量 JSON + 音频哈希索引/CAS blobs） */
+  format?: SnapshotFormat;
+  /** 写前 Project/Audio/* 与全部附属条目的聚合 SHA-256 */
+  audioEntriesHash?: string;
+  /** 写前附属条目哈希清单（用于 json_delta 无损重建 .vpr） */
+  extraAssets?: SnapshotAssetRef[];
+  /** 本次快照文件自身体积（字节） */
+  snapshotSizeBytes?: number;
+  /** 本次相比全量复制节省的音频冗余拷贝字节数 */
+  savedAudioCopyBytes?: number;
 }
 
 export interface EditDiffSummary {
@@ -99,6 +120,24 @@ export interface EditDiffSummary {
   summary: string;
 }
 
+export interface VoicebankComfortRange {
+  minPitch: number;
+  maxPitch: number;
+  minNoteName?: string;
+  maxNoteName?: string;
+  source?: "default" | "voicebank_profile" | "user_cache";
+}
+
+export interface StylePresetEntry {
+  styleName: string;
+  stylePresetID: string;
+  voiceCompID?: string;
+  voiceName?: string;
+  midiEffects?: VprMidiEffect[];
+  source: "builtin" | "template_cache";
+  aliases?: string[];
+}
+
 export interface VoicebankEntry {
   compID: string;
   name: string;
@@ -108,4 +147,6 @@ export interface VoicebankEntry {
   installPath?: string;
   source: "windows_registry" | "template_cache" | "filesystem_scan" | "builtin_catalog";
   hint?: string;
+  styles?: Array<{ styleName: string; stylePresetID: string; hasMidiEffects: boolean }>;
+  comfortRange?: VoicebankComfortRange;
 }

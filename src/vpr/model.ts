@@ -135,9 +135,12 @@ export interface TrackSummary {
   typeLabel: string;
   isMuted: boolean;
   isSoloMode: boolean;
+  volumeDb: number;
+  panpot: number;
   partCount: number;
   noteCount: number;
   voices: Array<{ compID: string; langIDs: number[] }>;
+  audioParts?: Array<{ partIndex: number; name: string; pos: number; originalName: string; durationMs: number | null }>;
 }
 
 export interface ProjectSummary {
@@ -180,13 +183,39 @@ export function summarizeSequence(sequence: VprSequence): ProjectSummary {
     }
     totalNotes += noteCount;
 
-    return {
+    const rawVol = track.volume?.events?.[0]?.value ?? 0;
+    const rawPan = track.panpot?.events?.[0]?.value ?? 0;
+    const audioParts =
+      track.type === TRACK_TYPE.AUDIO
+        ? parts.map((rawPart, pi) => {
+            const wav = rawPart.wav as { originalName?: unknown; name?: unknown } | undefined;
+            const region = rawPart.region as { begin?: unknown; end?: unknown } | undefined;
+            const begin = typeof region?.begin === "number" ? region.begin : 0;
+            const end = typeof region?.end === "number" ? region.end : null;
+            return {
+              partIndex: pi,
+              name: typeof rawPart.name === "string" ? rawPart.name : "",
+              pos: rawPart.pos ?? 0,
+              originalName:
+                typeof wav?.originalName === "string"
+                  ? wav.originalName
+                  : typeof wav?.name === "string"
+                    ? wav.name
+                    : "",
+              durationMs: end !== null ? Number(Math.max(0, end - begin).toFixed(2)) : null,
+            };
+          })
+        : undefined;
+
+    const item: TrackSummary = {
       trackIndex: idx,
       name: track.name,
       type: track.type,
       typeLabel: TRACK_TYPE_LABELS[track.type] ?? `unknown(${track.type})`,
       isMuted: Boolean(track.isMuted),
       isSoloMode: Boolean(track.isSoloMode),
+      volumeDb: Number((rawVol / 10).toFixed(1)),
+      panpot: rawPan,
       partCount: parts.length,
       noteCount,
       voices: Array.from(voiceMap.entries()).map(([compID, langSet]) => ({
@@ -194,6 +223,10 @@ export function summarizeSequence(sequence: VprSequence): ProjectSummary {
         langIDs: Array.from(langSet).sort((a, b) => a - b),
       })),
     };
+    if (audioParts) {
+      item.audioParts = audioParts;
+    }
+    return item;
   });
 
   const v = sequence.version;

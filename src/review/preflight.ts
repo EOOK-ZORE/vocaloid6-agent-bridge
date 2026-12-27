@@ -5,6 +5,7 @@ import { CONTROLLER_SPECS } from "../tuning/curves.js";
 import type { VoicebankEntry } from "../types/protocol.js";
 import type { VprSequence, VprVocalPart } from "../types/vpr.js";
 import {
+  getBarDurationTicks,
   LANG_ID,
   midiToNoteName,
   TICKS_PER_BEAT,
@@ -28,7 +29,9 @@ export type PreflightCategory =
   | "controller_out_of_range"
   | "multilingual_part_mismatch"
   | "theory_large_leap"
-  | "theory_long_breathless_phrase";
+  | "theory_long_breathless_phrase"
+  | "ja_pronunciation_particle"
+  | "ja_pronunciation_long_vowel";
 
 export interface PreflightIssue {
   severity: PreflightSeverity;
@@ -40,6 +43,14 @@ export interface PreflightIssue {
   message: string;
 }
 
+export interface PreflightVoicebankRangeInfo {
+  voiceName: string;
+  minPitch: number;
+  maxPitch: number;
+  rangeLabel: string;
+  source: "explicit" | "user_cache" | "voicebank_profile" | "default";
+}
+
 export interface PreflightReport {
   passed: boolean;
   errorCount: number;
@@ -47,12 +58,30 @@ export interface PreflightReport {
   infoCount: number;
   totalNotesChecked: number;
   summaryByCategory: Record<string, number>;
+  voicebankRangesUsed: Record<string, PreflightVoicebankRangeInfo>;
   issues: PreflightIssue[];
+}
+
+const JA_O_ROW_SINGLE_CHARS = new Set([
+  "お", "こ", "ご", "そ", "ぞ", "と", "ど", "の", "ほ", "ぼ", "ぽ", "も", "よ", "ろ", "を", "ぉ",
+  "オ", "コ", "ゴ", "ソ", "ゾ", "ト", "ド", "ノ", "ホ", "ボ", "ポ", "モ", "ヨ", "ロ", "ヲ", "ォ",
+]);
+
+const JA_O_ROW_SMALL_ENDINGS = new Set(["ょ", "ぉ", "ョ", "ォ"]);
+
+/**
+ * 判断日文假名音节是否以オ段（o 元音）结尾（涵盖单字オ段、浊音/半浊音及 しょ/きょう/ふぉ 等拗音）。
+ */
+export function isJapaneseORowKana(lyric: string): boolean {
+  const s = lyric.trim();
+  if (!s) return false;
+  const last = s[s.length - 1]!;
+  return JA_O_ROW_SINGLE_CHARS.has(last) || JA_O_ROW_SMALL_ENDINGS.has(last);
 }
 
 /**
  * 增强版静态工程体检：
- * 稳定检出 11 类常见工程与乐理缺陷，精准定位到轨道 / Part / 小节 / 音符。
+ * 稳定检出 13 类常见工程、分声库音域、乐理与日语歌唱发音缺陷，精准定位到轨道 / Part / 小节 / 音符。
  */
 export function runStaticPreflight(
   sequence: VprSequence,
@@ -63,20 +92,41 @@ export function runStaticPreflight(
     minNoteMs?: number;
     maxLeapSemitones?: number;
     maxBreathlessSec?: number;
+    enableJaPronunciationHints?: boolean;
   },
 ): PreflightReport {
   const issues: PreflightIssue[] = [];
-  const minPitch = options?.minPitch ?? 48; // C3
-  const maxPitch = options?.maxPitch ?? 84; // C6
+  const defaultMinPitch = 48; // C3
+  const defaultMaxPitch = 84; // C6
+  const explicitMinPitch = options?.minPitch;
+  const explicitMaxPitch = options?.maxPitch;
   const minNoteMs = options?.minNoteMs ?? 50;
   const maxLeapSemitones = options?.maxLeapSemitones ?? 12;
   const maxBreathlessSec = options?.maxBreathlessSec ?? 12;
+  const enableJaHints = options?.enableJaPronunciationHints !== false;
+
   const bpm = getPrimaryBpm(sequence);
   const secPerTick = 60 / (bpm * TICKS_PER_BEAT);
   const timeSigs = sequence.masterTrack?.timeSig?.events ?? [];
+  const primaryBarTicks = getBarDurationTicks(timeSigs[0]?.numer ?? 4, timeSigs[0]?.denom ?? 4);
+
   const usableCompIDs = new Set(
     installedVoicebanks.filter((v) => v.usable && v.compID).map((v) => v.compID),
   );
+  const voicebankByCompID = new Map<string, VoicebankEntry>();
+  for (const vb of installedVoicebanks) {
+    if (vb.compID) {
+      voicebankByCompID.set(vb.compID, vb);
+    }
+  }
+  const declaredVoiceNames = new Map<string, string>();
+  for (const v of sequence.voices ?? []) {
+    if (v.compID) {
+      declaredVoiceNames.set(v.compID, v.name || v.compID);
+    }
+  }
+
+  const voicebankRangesUsed: Record<string, PreflightVoicebankRangeInfo> = {};
 
   // 1. phoneme 红线门禁
   for (const v of validatePhonemeGate(sequence)) {
@@ -101,8 +151,45 @@ export function runStaticPreflight(
       const part = track.parts[pi] as VprVocalPart | undefined;
       if (!part) continue;
 
-      // 2. 声库注册校验
+      // 2. 声库注册校验 + 分声库舒适音域解析
       const compID = part.aiVoice?.compID ?? part.voice?.compID ?? "";
+      const matchedVoicebank = compID ? voicebankByCompID.get(compID) : undefined;
+      const voiceLabel =
+        matchedVoicebank?.name ||
+        (compID ? declaredVoiceNames.get(compID) || compID : "default");
+
+      let partMinPitch = defaultMinPitch;
+      let partMaxPitch = defaultMaxPitch;
+      let rangeSource: PreflightVoicebankRangeInfo["source"] = "default";
+
+      if (matchedVoicebank?.comfortRange) {
+        partMinPitch = matchedVoicebank.comfortRange.minPitch;
+        partMaxPitch = matchedVoicebank.comfortRange.maxPitch;
+        rangeSource =
+          matchedVoicebank.comfortRange.source === "voicebank_profile"
+            ? "voicebank_profile"
+            : "user_cache";
+      }
+      if (explicitMinPitch !== undefined) {
+        partMinPitch = explicitMinPitch;
+        rangeSource = "explicit";
+      }
+      if (explicitMaxPitch !== undefined) {
+        partMaxPitch = explicitMaxPitch;
+        rangeSource = "explicit";
+      }
+
+      const rangeKey = compID || "_default";
+      if (!voicebankRangesUsed[rangeKey]) {
+        voicebankRangesUsed[rangeKey] = {
+          voiceName: voiceLabel,
+          minPitch: partMinPitch,
+          maxPitch: partMaxPitch,
+          rangeLabel: `${midiToNoteName(partMinPitch)}..${midiToNoteName(partMaxPitch)}`,
+          source: rangeSource,
+        };
+      }
+
       if (usableCompIDs.size > 0 && compID && !usableCompIDs.has(compID)) {
         issues.push({
           severity: "warning",
@@ -149,6 +236,7 @@ export function runStaticPreflight(
         totalNotesChecked++;
         const absPos = (part.pos ?? 0) + note.pos;
         const bar = tickToBar(absPos, timeSigs);
+        const noteLang = note.langID ?? part.voice?.langID ?? LANG_ID.JAPANESE;
 
         // 4. AI 轨 Note 级 langID 与 Part 级 aiVoice.langIDs 一致性校验
         if (
@@ -170,10 +258,13 @@ export function runStaticPreflight(
           });
         }
 
+        let prevNote: (typeof sorted)[number]["note"] | undefined;
+        let gapTicks = Number.POSITIVE_INFINITY;
+
         if (i > 0) {
-          const prev = sorted[i - 1]!.note;
-          const prevEnd = prev.pos + prev.duration;
-          const gapTicks = note.pos - prevEnd;
+          prevNote = sorted[i - 1]!.note;
+          const prevEnd = prevNote.pos + prevNote.duration;
+          gapTicks = note.pos - prevEnd;
 
           // 5. 音符重叠检测
           if (gapTicks < 0) {
@@ -189,7 +280,7 @@ export function runStaticPreflight(
           }
 
           // 6. 基础乐理提示：紧密衔接的超大音程跳进 (> 12 半音)
-          const leap = Math.abs(note.number - prev.number);
+          const leap = Math.abs(note.number - prevNote.number);
           if (leap > maxLeapSemitones && gapTicks < TICKS_PER_BEAT) {
             issues.push({
               severity: "info",
@@ -198,7 +289,7 @@ export function runStaticPreflight(
               partIndex: pi,
               noteIndex,
               bar,
-              message: `音符 #${noteIndex} (${midiToNoteName(prev.number)} → ${midiToNoteName(note.number)}) 存在 ${leap} 半音超大跳进且无换气间隔，建议检查演唱自然度。`,
+              message: `音符 #${noteIndex} (${midiToNoteName(prevNote.number)} → ${midiToNoteName(note.number)}) 存在 ${leap} 半音超大跳进且无换气间隔，建议检查演唱自然度。`,
             });
           }
 
@@ -237,8 +328,12 @@ export function runStaticPreflight(
           });
         }
 
-        // 9. 音域越界检测
-        if (note.number < minPitch || note.number > maxPitch) {
+        // 9. 分声库 / 全局建议音域越界检测
+        if (note.number < partMinPitch || note.number > partMaxPitch) {
+          const rangeDesc =
+            rangeSource === "user_cache" || rangeSource === "voicebank_profile"
+              ? `声库 ${voiceLabel} 建议舒适音域 [${midiToNoteName(partMinPitch)}, ${midiToNoteName(partMaxPitch)}]`
+              : `建议人声音域 [${midiToNoteName(partMinPitch)}, ${midiToNoteName(partMaxPitch)}]`;
           issues.push({
             severity: "warning",
             category: "pitch_range",
@@ -246,7 +341,7 @@ export function runStaticPreflight(
             partIndex: pi,
             noteIndex,
             bar,
-            message: `音符 #${noteIndex} (${note.lyric}) 音高 ${midiToNoteName(note.number)} (${note.number}) 超出建议人声音域 [${midiToNoteName(minPitch)}, ${midiToNoteName(maxPitch)}]。`,
+            message: `音符 #${noteIndex} (${note.lyric}) 音高 ${midiToNoteName(note.number)} (${note.number}) 超出${rangeDesc}。`,
           });
         }
 
@@ -264,7 +359,6 @@ export function runStaticPreflight(
         }
 
         // 11. G2PA 英文多音节词退化检测
-        const noteLang = note.langID ?? part.voice?.langID ?? LANG_ID.JAPANESE;
         if (
           !note.isProtected &&
           noteLang === LANG_ID.ENGLISH &&
@@ -280,6 +374,55 @@ export function runStaticPreflight(
             bar,
             message: `音符 #${noteIndex} 英文歌词「${note.lyric}」疑似为多音节词，单音符输入 V6 G2PA 易退化为 'u:'，建议拆分为单音节。`,
           });
+        }
+
+        // 12 & 13. 日语歌唱高频发音软提示（info 级，仅对未手动锁定 isProtected=true 的日语音符提示）
+        if (enableJaHints && !note.isProtected && noteLang === LANG_ID.JAPANESE && prevNote) {
+          const trimmedLyric = note.lyric.trim();
+          const prevLang = prevNote.langID ?? part.voice?.langID ?? LANG_ID.JAPANESE;
+
+          // 12. 助词 は / へ 排查建议（助词不会出现在乐句绝对开头）
+          if ((trimmedLyric === "は" || trimmedLyric === "へ") && gapTicks < primaryBarTicks * 2) {
+            if (trimmedLyric === "は") {
+              issues.push({
+                severity: "info",
+                category: "ja_pronunciation_particle",
+                trackIndex: ti,
+                partIndex: pi,
+                noteIndex,
+                bar,
+                message: `音符 #${noteIndex} 歌词「は」未锁定音素，V6 G2PA 默认发 'h a'；若作日语助词使用，建议锁定 phoneme="w a" (isProtected=true) 或改写为「わ」。`,
+              });
+            } else {
+              issues.push({
+                severity: "info",
+                category: "ja_pronunciation_particle",
+                trackIndex: ti,
+                partIndex: pi,
+                noteIndex,
+                bar,
+                message: `音符 #${noteIndex} 歌词「へ」未锁定音素，V6 G2PA 默认发 'h e'；若作日语方向助词使用，建议锁定 phoneme="e" (isProtected=true) 或改写为「え」。`,
+              });
+            }
+          }
+
+          // 13. オ段假名紧接 う/ウ 的长音尾母音排查建议（如 しょう / ような / そう / とう）
+          if (
+            (trimmedLyric === "う" || trimmedLyric === "ウ") &&
+            prevLang === LANG_ID.JAPANESE &&
+            gapTicks < TICKS_PER_BEAT &&
+            isJapaneseORowKana(prevNote.lyric)
+          ) {
+            issues.push({
+              severity: "info",
+              category: "ja_pronunciation_long_vowel",
+              trackIndex: ti,
+              partIndex: pi,
+              noteIndex,
+              bar,
+              message: `音符 #${noteIndex}（「${prevNote.lyric.trim()}${trimmedLyric}」的「${trimmedLyric}」）紧接オ段假名且未锁定音素，V6 G2PA 默认发 'M' (u)；若属オ段长音（如 しょう/ような），建议改写为延音 "-" 或锁定 phoneme="o" (isProtected=true)。`,
+            });
+          }
         }
       }
     }
@@ -301,6 +444,7 @@ export function runStaticPreflight(
     infoCount,
     totalNotesChecked,
     summaryByCategory,
+    voicebankRangesUsed,
     issues,
   };
 }

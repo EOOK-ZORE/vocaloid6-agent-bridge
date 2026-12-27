@@ -14,14 +14,29 @@ export class BridgeRuntime {
 
   constructor(config?: Partial<BridgeConfig>) {
     const base = loadBridgeConfig();
+    const resolvedStateDir = config?.stateDir ? path.resolve(config.stateDir) : base.stateDir;
+    const derivedFromState: Partial<BridgeConfig> = config?.stateDir
+      ? {
+          stateDir: resolvedStateDir,
+          snapshotsDir: path.join(resolvedStateDir, "snapshots"),
+          voicebankCachePath: path.join(resolvedStateDir, "voicebanks.local.json"),
+          watchDir: path.join(resolvedStateDir, "watch"),
+        }
+      : {};
     this.config = {
       ...base,
+      ...derivedFromState,
       ...config,
+      stateDir: resolvedStateDir,
     };
     this.contextGuard = new ContextGuard();
     this.snapshotStore = new SnapshotStore(
       this.config.snapshotsDir,
       this.config.maxSnapshotsPerProject,
+      {
+        tieredSnapshotThresholdBytes: this.config.tieredSnapshotThresholdBytes,
+        audioZipCompression: this.config.audioZipCompression,
+      },
     );
     this.watchStore = new WatchFolderStore(this.config.watchDir, this.config.stateDir);
     this.activeProjectPath = this.config.defaultProjectPath ?? null;

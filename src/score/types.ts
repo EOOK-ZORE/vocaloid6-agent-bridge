@@ -1,6 +1,6 @@
 import { midiToNoteName, TICKS_PER_BEAT } from "../vpr/constants.js";
 
-export type ScoreFormat = "midi" | "musicxml" | "vsqx";
+export type ScoreFormat = "midi" | "musicxml" | "vsqx" | "svp";
 export type MonophonicStrategy = "highest" | "lowest" | "first";
 
 export interface ParsedScoreNote {
@@ -13,11 +13,30 @@ export interface ParsedScoreNote {
   phoneme?: string;
 }
 
+export interface ParsedScoreGroup {
+  name: string;
+  notes: ParsedScoreNote[];
+}
+
+export interface ParsedScoreAudioTrack {
+  trackIndex: number;
+  name: string;
+  filename: string;
+  resolvedPath: string;
+  pos: number;
+  durationSec?: number;
+  gainDecibel: number;
+  mute: boolean;
+  solo: boolean;
+}
+
 export interface ParsedScoreTrack {
   trackIndex: number;
   name: string;
   isDrum: boolean;
   notes: ParsedScoreNote[];
+  /** 可选：来自 .svp 等格式的逻辑段落分组（如 verse1 / chorus1） */
+  groups?: ParsedScoreGroup[];
 }
 
 export interface ParsedScore {
@@ -28,6 +47,8 @@ export interface ParsedScore {
   timeSigNumer: number;
   timeSigDenom: number;
   tracks: ParsedScoreTrack[];
+  /** 可选：来自 .svp 等工程文件的关联伴奏/参考音频轨 */
+  audioTracks?: ParsedScoreAudioTrack[];
 }
 
 export interface ScoreTrackInspection {
@@ -36,12 +57,15 @@ export interface ScoreTrackInspection {
   isDrum: boolean;
   noteCount: number;
   lyricCount: number;
+  customPhonemeCount: number;
   overlapCount: number;
   isPolyphonic: boolean;
   minPitch: number | null;
   maxPitch: number | null;
   pitchRangeLabel: string;
   durationBars: number;
+  groupCount: number;
+  groupNames: string[];
   recommendedForVocal: boolean;
 }
 
@@ -53,6 +77,16 @@ export interface ScoreInspectionReport {
   timeSig: string;
   trackCount: number;
   tracks: ScoreTrackInspection[];
+  audioTracks?: Array<{
+    trackIndex: number;
+    name: string;
+    filename: string;
+    resolvedPath: string;
+    pos: number;
+    gainDecibel: number;
+    mute: boolean;
+    solo: boolean;
+  }>;
   recommendation: string;
 }
 
@@ -62,6 +96,7 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
     const sorted = [...tr.notes].sort((a, b) => a.pos - b.pos || b.pitch - a.pitch);
     let overlapCount = 0;
     let lyricCount = 0;
+    let customPhonemeCount = 0;
     let minPitch: number | null = null;
     let maxPitch: number | null = null;
     let maxEnd = 0;
@@ -69,6 +104,7 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
     for (let i = 0; i < sorted.length; i++) {
       const n = sorted[i]!;
       if (n.lyric && n.lyric.trim().length > 0) lyricCount++;
+      if (n.phoneme && n.phoneme.trim().length > 0) customPhonemeCount++;
       if (minPitch === null || n.pitch < minPitch) minPitch = n.pitch;
       if (maxPitch === null || n.pitch > maxPitch) maxPitch = n.pitch;
       if (n.pos + n.duration > maxEnd) maxEnd = n.pos + n.duration;
@@ -82,6 +118,7 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
 
     const inVocalRange = minPitch !== null && maxPitch !== null && minPitch >= 40 && maxPitch <= 88;
     const recommendedForVocal = !tr.isDrum && sorted.length > 0 && inVocalRange;
+    const groupNames = (tr.groups ?? []).map((g) => g.name);
 
     return {
       trackIndex: tr.trackIndex,
@@ -89,6 +126,7 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
       isDrum: tr.isDrum,
       noteCount: sorted.length,
       lyricCount,
+      customPhonemeCount,
       overlapCount,
       isPolyphonic: overlapCount > 0,
       minPitch,
@@ -98,6 +136,8 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
           ? `${midiToNoteName(minPitch)}..${midiToNoteName(maxPitch)}`
           : "empty",
       durationBars: barTicks > 0 ? Number((maxEnd / barTicks).toFixed(2)) : 0,
+      groupCount: groupNames.length,
+      groupNames,
       recommendedForVocal,
     };
   });
@@ -107,11 +147,18 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
     tracks.find((t) => t.recommendedForVocal && !t.isPolyphonic) ??
     tracks.find((t) => !t.isDrum && t.noteCount > 0);
 
+  const audioNote =
+    score.audioTracks && score.audioTracks.length > 0
+      ? `；另检测到 ${score.audioTracks.length} 条关联音频轨（可在 import_score 传 importAudioTracks=true 同步导入）`
+      : "";
+  const groupNote =
+    best && best.groupCount > 1 ? `，含 ${best.groupCount} 个逻辑段落分组` : "";
+
   const recommendation = best
-    ? `推荐导入轨道 #${best.trackIndex}「${best.name}」（${best.noteCount} 音符，音域 ${best.pitchRangeLabel}${best.isPolyphonic ? "，含复音重叠，导入时将自动单声部化" : "，纯单声部"}）。`
+    ? `推荐导入轨道 #${best.trackIndex}「${best.name}」（${best.noteCount} 音符，音域 ${best.pitchRangeLabel}${groupNote}${best.isPolyphonic ? "，含复音重叠，导入时将自动单声部化" : "，纯单声部"}）${audioNote}。`
     : "未在曲谱中检测到可演唱的非鼓旋律轨。";
 
-  return {
+  const report: ScoreInspectionReport = {
     format: score.format,
     filePath: score.filePath,
     title: score.title,
@@ -121,6 +168,19 @@ export function buildScoreInspection(score: ParsedScore): ScoreInspectionReport 
     tracks,
     recommendation,
   };
+  if (score.audioTracks && score.audioTracks.length > 0) {
+    report.audioTracks = score.audioTracks.map((a) => ({
+      trackIndex: a.trackIndex,
+      name: a.name,
+      filename: a.filename,
+      resolvedPath: a.resolvedPath,
+      pos: a.pos,
+      gainDecibel: a.gainDecibel,
+      mute: a.mute,
+      solo: a.solo,
+    }));
+  }
+  return report;
 }
 
 /**

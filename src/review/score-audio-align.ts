@@ -155,6 +155,8 @@ function percentile(sorted: number[], p: number): number {
 export type NoteAlignmentFlag = "ok" | "missing" | "sharp" | "flat" | "rushed" | "dragged" | "vibrato_wide";
 
 export interface NoteAlignmentMetric {
+  partIndex?: number;
+  partName?: string;
   noteIndex: number;
   bar: number;
   lyric: string;
@@ -190,7 +192,8 @@ export interface PhraseAlignmentSummary {
 export interface ScoreAudioAlignmentReport {
   wavPath: string;
   trackIndex: number;
-  partIndex: number;
+  partIndex: number | "all";
+  partsAnalyzed: number[];
   sampleRate: number;
   audioDurationSec: number;
   audioOffsetSec: number;
@@ -216,7 +219,8 @@ export interface ScoreAudioAlignmentReport {
 
 export interface ScoreAudioAlignOptions {
   trackIndex?: number;
-  partIndex?: number;
+  /** 目标 Part 索引（传入 "all" 或多 Part 轨缺省时，自动跨全轨所有 Part 对齐整曲干声） */
+  partIndex?: number | "all";
   /** 音频整体时间偏移补偿（秒，默认 0） */
   audioOffsetSec?: number;
   /** 跑调判定阈值（音分，默认 25 cent） */
@@ -238,7 +242,6 @@ export async function analyzeScoreAudioAlignment(
   options?: ScoreAudioAlignOptions,
 ): Promise<ScoreAudioAlignmentReport> {
   const trackIndex = options?.trackIndex ?? 0;
-  const partIndex = options?.partIndex ?? 0;
   const track = sequence.tracks[trackIndex];
   if (!track) {
     throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${trackIndex}`);
@@ -246,9 +249,22 @@ export async function analyzeScoreAudioAlignment(
   if (track.type === TRACK_TYPE.AUDIO) {
     throw new BridgeError("AUDIO_TRACK_READONLY", `轨道 #${trackIndex} 为音频轨，无法作为乐谱基准。`);
   }
-  const part = track.parts[partIndex] as VprVocalPart | undefined;
-  if (!part) {
-    throw new BridgeError("TARGET_NOT_FOUND", `轨道 #${trackIndex} 中找不到 Part #${partIndex}`);
+  if (!Array.isArray(track.parts) || track.parts.length === 0) {
+    throw new BridgeError("TARGET_NOT_FOUND", `轨道 #${trackIndex} 不包含任何 Part。`);
+  }
+
+  let partIndicesToAnalyze: number[];
+  let reportPartIndex: number | "all";
+  if (options?.partIndex === "all" || (options?.partIndex === undefined && track.parts.length > 1)) {
+    partIndicesToAnalyze = track.parts.map((_, idx) => idx);
+    reportPartIndex = "all";
+  } else {
+    const singleIdx = options?.partIndex ?? 0;
+    if (!track.parts[singleIdx]) {
+      throw new BridgeError("TARGET_NOT_FOUND", `轨道 #${trackIndex} 中找不到 Part #${singleIdx}`);
+    }
+    partIndicesToAnalyze = [singleIdx];
+    reportPartIndex = singleIdx;
   }
 
   const decoded = await decodeWavPcm(wavPath);
@@ -295,17 +311,38 @@ export async function analyzeScoreAudioAlignment(
   const yinWin = Math.min(mono.length, Math.max(1024, Math.round(sampleRate * 0.046)));
   const yinHop = Math.max(1, Math.round(sampleRate * 0.01));
 
-  const partOffset = part.pos ?? 0;
-  const rawNotes = [...(part.notes ?? [])]
-    .map((n, idx) => ({ note: n, noteIndex: idx }))
-    .sort((a, b) => a.note.pos - b.note.pos);
+  const rawNotes: Array<{
+    note: NonNullable<VprVocalPart["notes"]>[number];
+    noteIndex: number;
+    partIndex: number;
+    partName: string;
+    absStartTick: number;
+    absEndTick: number;
+  }> = [];
+
+  for (const pi of partIndicesToAnalyze) {
+    const p = track.parts[pi] as VprVocalPart | undefined;
+    if (!p) continue;
+    const pOffset = p.pos ?? 0;
+    const pName = typeof p.name === "string" ? p.name : "";
+    for (let ni = 0; ni < (p.notes ?? []).length; ni++) {
+      const n = p.notes![ni]!;
+      rawNotes.push({
+        note: n,
+        noteIndex: ni,
+        partIndex: pi,
+        partName: pName,
+        absStartTick: pOffset + n.pos,
+        absEndTick: pOffset + n.pos + n.duration,
+      });
+    }
+  }
+  rawNotes.sort((a, b) => a.absStartTick - b.absStartTick);
 
   const metrics: NoteAlignmentMetric[] = [];
 
   for (let i = 0; i < rawNotes.length; i++) {
-    const { note, noteIndex } = rawNotes[i]!;
-    const absStartTick = partOffset + note.pos;
-    const absEndTick = absStartTick + note.duration;
+    const { note, noteIndex, partIndex: curPartIndex, partName, absStartTick, absEndTick } = rawNotes[i]!;
     const expectedStartSec = tickToSeconds(absStartTick, sequence) + audioOffsetSec;
     const expectedEndSec = tickToSeconds(absEndTick, sequence) + audioOffsetSec;
     const expectedDurSec = Math.max(0.02, expectedEndSec - expectedStartSec);
@@ -315,12 +352,11 @@ export async function analyzeScoreAudioAlignment(
     // 限制搜索窗口不跨入相邻音符中点，防止借邻音能量误报
     const prevEndSec =
       i > 0
-        ? tickToSeconds(partOffset + rawNotes[i - 1]!.note.pos + rawNotes[i - 1]!.note.duration, sequence) +
-          audioOffsetSec
+        ? tickToSeconds(rawNotes[i - 1]!.absEndTick, sequence) + audioOffsetSec
         : 0;
     const nextStartSec =
       i + 1 < rawNotes.length
-        ? tickToSeconds(partOffset + rawNotes[i + 1]!.note.pos, sequence) + audioOffsetSec
+        ? tickToSeconds(rawNotes[i + 1]!.absStartTick, sequence) + audioOffsetSec
         : durationSec;
 
     const leftGap = Math.max(0, expectedStartSec - prevEndSec);
@@ -452,7 +488,8 @@ export async function analyzeScoreAudioAlignment(
       }
     }
 
-    metrics.push({
+    const metric: NoteAlignmentMetric = {
+      partIndex: curPartIndex,
       noteIndex,
       bar,
       lyric: note.lyric,
@@ -468,7 +505,11 @@ export async function analyzeScoreAudioAlignment(
       pitchCentsIQR,
       voicedFrameRatio,
       flags,
-    });
+    };
+    if (partName) {
+      metric.partName = partName;
+    }
+    metrics.push(metric);
   }
 
   // 逐乐句聚合（间隔 >= 0.5 秒切分新乐句）
@@ -534,7 +575,8 @@ export async function analyzeScoreAudioAlignment(
   return {
     wavPath: decoded.absPath,
     trackIndex,
-    partIndex,
+    partIndex: reportPartIndex,
+    partsAnalyzed: partIndicesToAnalyze,
     sampleRate,
     audioDurationSec: durationSec,
     audioOffsetSec,
