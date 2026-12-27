@@ -1,0 +1,41 @@
+name: Bug Report
+description: 反馈程序缺陷、.vpr 读写异常或 VOCALOID6 兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Problem Description
+      description: 清晰描述发生了什么问题，以及预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      description: 请列出调用的 MCP 工具/动作、参数及操作顺序。
+      placeholder: |
+        1. 调用 v6_query(...)
+        2. 调用 v6_command(...)
+        3. 在 VOCALOID6 中执行 File -> Revert 后观察到...
+    validations:
+      required: true
+
+  - type: input
+    id: v6-version
+    attributes:
+      label: VOCALOID6 版本 / VOCALOID6 Version
+      placeholder: 例如 6.12.0.1
+    validations:
+      required: false
+
+  - type: textarea
+    id: doctor-output
+    attributes:
+      label: 环境自检输出 / Output of `npm run doctor -- --json`
+      description: 请粘贴脱敏后的 `npm run doctor -- --json` 输出（注意不要附带私人文件路径或版权音频）。
+      render: json
+    validations:
+      required: false

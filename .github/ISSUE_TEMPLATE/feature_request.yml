@@ -1,0 +1,30 @@
+name: Feature Request
+description: 建议新功能、新工具动作或工作流改进
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 使用场景与痛点 / Use Case & Motivation
+      description: 描述你希望完成的真实制曲或调教场景，以及当前缺少什么能力。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 建议新增或扩展的 MCP action、参数或交互方式。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 影响范围 / Scope
+      options:
+        - label: 涉及 .vpr 6.5.1 格式或新字段写入
+        - label: 涉及音频轨（type=1）或外部音频处理
+        - label: 涉及多语种歌词 / G2PA 规则
+        - label: 涉及跨引擎工作流（如 SynthV / DAW）
