@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- On-demand Skill reference, CLI discovery via `describe --list` and `describe <action> --brief`, and `--summary` for small responses.
+- Project and context-store locks, shared expiry and revocation, and a final fingerprint check before guarded replacement. `--out` only creates new JSON files outside bridge state. Post-commit reporting failures return warnings.
+- **Agent CLI (`src/cli.ts`, `src/tools/dispatch.ts`)**: New `status` / `describe` / `query` / `command` / `review` / `editor` subcommands exposing the full MCP surface through one shared dispatcher. Arguments via `--args-file`, `--args @file`, `--args -` (stdin), inline JSON, or repeatable `--set key=value`; `--project`, `--context`, `--write`, `--must-change`, `--fields`; `--out <file>` writes the full result to disk and prints only a compact summary (always retaining `contextId`) to keep bulk note data out of the model context.
+- **Cross-process write contexts (`src/guard/context.ts`)**: `ContextGuard` can persist `writeIntent` tokens to `stateDir/contexts.json` (atomic tmp+rename, 12h TTL via `V6MCP_CONTEXT_TTL_MINUTES`). Enabled automatically for the CLI, opt-in for MCP via `V6MCP_PERSIST_CONTEXTS=1`. SHA-256 re-verification before writes is unchanged; cross-process `readOnly` ids still fail with `CONTEXT_READONLY`.
+- **Lite MCP profile (`src/server.ts`)**: `--lite` or `V6MCP_TOOL_PROFILE=lite` registers a single `v6` tool (`tool` enum + `action` + `args`), shrinking the always-on `tools/list` payload by ~70% for chat clients that can only use MCP.
+
+### Changed
+- MCP and CLI responses are now compact JSON by default (~30% fewer characters); set `V6MCP_PRETTY_JSON=1` or pass `--pretty` for indented output.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added (v1.1 P0 — Complete Cover & Multi-Part Production Loop)

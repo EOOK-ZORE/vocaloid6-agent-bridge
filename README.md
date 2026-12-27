@@ -31,6 +31,20 @@ Inspired by [`synthv-agent-bridge`](https://github.com/SynthVCopilot/synthv-agen
 | `v6_review` | Read-only static preflight checks (empty-phoneme guard, overlaps, range, unconverted kanji warnings) and watch-folder WAV objective QC |
 | `v6_editor` | State-aware helper to open working copies in VOCALOID6 or guide a running instance to hot-reload via `File → Revert` |
 
+### Three Access Modes (pick by client capability)
+
+All three modes share one dispatch layer (`src/tools/dispatch.ts`), so optimistic locking, the phoneme gate, and snapshots behave identically:
+
+| Mode | Launch | Always-on context | Best for |
+| --- | --- | --- | --- |
+| **Agent CLI** (recommended) | `node dist/src/index.js query/command/...` | 0 (SKILL.md loaded on demand) | Shell-capable agents: Antigravity, Claude Code, Codex, Cursor |
+| **Lite MCP** | `node dist/src/index.js --lite` or `V6MCP_TOOL_PROFILE=lite` | 1 `v6` tool (~30% of full schema) | Chat clients that can only use MCP, e.g. Claude Desktop |
+| **Full MCP** | `node dist/src/index.js` | 6 aggregated tools | Clients that benefit from per-responsibility tool listings |
+
+- Both MCP profiles and the CLI return **compact JSON** by default (~30% fewer characters than indented output); set `V6MCP_PRETTY_JSON=1` or pass `--pretty` to indent.
+- Each CLI call is a separate process, so `writeIntent` contexts are persisted to `.v6-bridge/contexts.json` (12h TTL, configurable via `V6MCP_CONTEXT_TTL_MINUTES`). The `.vpr` SHA-256 is still re-verified before every write, so overwrite protection is unchanged.
+- To mix modes (context from MCP, write via CLI), set `V6MCP_PERSIST_CONTEXTS=1` on the MCP process and share the same `V6MCP_STATE_DIR`.
+
 ## How It Works
 
 Unlike Synthesizer V Studio 2 Pro, VOCALOID6 provides no public live scripting API. Rather than DLL injection, voicebank decryption, or fragile UI blind-clicking, this project builds a reliable workflow around **lossless `.vpr` file collaboration + native `File → Revert` hot-reload + manual export watch-folder feedback**:
@@ -99,6 +113,24 @@ node dist/src/index.js preflight song.vpr         # Run static project preflight
 node dist/src/index.js open song.vpr              # Window-title-aware VOCALOID6 launch or Revert/Open guidance
 ```
 
+Agent CLI (MCP-equivalent read/write surface, JSON output, exit code 0/1):
+
+```powershell
+# 1. Read a slice and issue a write context; full result goes to a file, stdout shows a compact summary (incl. contextId)
+node dist/src/index.js query track_notes --project song.vpr --set trackIndex=0 --write --out tmp/notes.json
+# 2. Generate ops.json locally with a script, then apply atomically
+node dist/src/index.js command batch --project song.vpr --context <contextId> --args-file ops.json
+# 3. Preflight and reload guidance
+node dist/src/index.js review preflight --project song.vpr
+node dist/src/index.js editor open_or_reload --project song.vpr
+```
+
+Use `describe --list` for action names, `describe edit_notes --brief` for argument names, or omit the flag for full details. `--summary` returns a top-level summary with warnings and context IDs. `--out` only creates new JSON files outside bridge state. If saving the result fails after success, stdout includes the full result and a warning. Do not repeat the mutation.
+
+On `BRIDGE_BUSY`, wait and query again. After a crash, remove a project’s adjacent `.v6-bridge.lock` or the state directory’s `contexts.json.lock` only after verifying its PID has exited and no writer is active. Avoid saving in the editor during a write, since external editors do not honor bridge locks.
+
+> Windows PowerShell 5.1 strips double quotes from inline JSON passed to native programs; prefer `--args-file`, `--args -` (stdin), or `--set key=value`.
+
 ## Known Limitations
 
 - Because VOCALOID6 has no official live scripting API, editing follows a turn-based `Save → Atomic Write → Revert` cycle rather than live in-editor selection, viewport, playback, or native `Ctrl+Z` control
@@ -120,7 +152,7 @@ vocaloid6-agent-bridge/
 ├── scripts/
 │   └── ci-check.mjs          Repository hygiene & CLI --doctor smoke verification
 ├── skills/
-│   └── vocaloid6-agent-bridge/SKILL.md  Companion Agent Skill & FileRevertCommand guide
+│   └── vocaloid6-agent-bridge/SKILL.md  Agent CLI quick guide
 ├── src/
 │   ├── index.ts              CLI / MCP stdio entry
 │   ├── cli.ts                MCP host registration diagnostics & doctor / preflight / inspect / open CLI
@@ -153,12 +185,13 @@ vocaloid6-agent-bridge/
 
 | Document | Contents |
 | --- | --- |
+| [milestone-v1.2.md](docs/milestone-v1.2.md) | v1.2 development progress, token benchmarks and next steps (简体中文) |
 | [milestone-v1.0.0.md](docs/milestone-v1.0.0.md) | v1.0.0 milestone summary, live workflow findings, and v1.1+ roadmap backlog (简体中文) |
 | [project-plan.md](docs/project-plan.md) | Full background, scope boundaries, architecture, 8-module breakdown, phased acceptance criteria, and live V6 findings (简体中文) |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | Verified VPR 6.5.1 archive structure, track types, phoneme gate, `aiExp` and `midiEffects` reference |
 | [cross-engine-workflow.md](docs/cross-engine-workflow.md) | Bidirectional score exchange & collaboration workflow with `synthv-agent-bridge` |
 | [prompt-cookbook.md](docs/prompt-cookbook.md) | Ready-to-use prompt examples for drafting, tuning, multilingual singing, and deep audio QC |
-| [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Companion Agent Skill with `FileRevertCommand` shortcut setup and AI tuning guardrails |
+| [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Agent CLI quick guide with separate [shortcut and tuning workflows](skills/vocaloid6-agent-bridge/references/workflows.md) |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and upcoming v1.1+ planned changes |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local verification workflow, VPR 6.5.1 guardrails, and contribution guidelines |
 

@@ -26,6 +26,17 @@ export interface BridgeConfig {
   audioZipCompression: AudioZipCompressionMode;
   /** 触发轻量 JSON 分层快照的附属音频体积阈值（字节，默认 64 KiB） */
   tieredSnapshotThresholdBytes: number;
+  /** 是否把 writeIntent contextId 落盘到 stateDir/contexts.json（CLI 多进程调用必需；默认关闭） */
+  persistContexts: boolean;
+  /** 落盘 contextId 的有效期（分钟，默认 720） */
+  contextTtlMinutes: number;
+  /** MCP / CLI 返回 JSON 是否缩进美化（默认 false：紧凑 JSON 节省 token） */
+  prettyJson: boolean;
+}
+
+export function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
 export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
@@ -58,6 +69,9 @@ export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
       ? parsedTierThreshold
       : 64 * 1024;
 
+  const parsedTtl = Number.parseInt(process.env.V6MCP_CONTEXT_TTL_MINUTES || "720", 10);
+  const contextTtlMinutes = Number.isFinite(parsedTtl) && parsedTtl > 0 ? parsedTtl : 720;
+
   const config: BridgeConfig = {
     stateDir,
     snapshotsDir,
@@ -66,6 +80,9 @@ export function loadBridgeConfig(cwd: string = process.cwd()): BridgeConfig {
     maxSnapshotsPerProject,
     audioZipCompression,
     tieredSnapshotThresholdBytes,
+    persistContexts: isTruthyEnv(process.env.V6MCP_PERSIST_CONTEXTS),
+    contextTtlMinutes,
+    prettyJson: isTruthyEnv(process.env.V6MCP_PRETTY_JSON),
   };
 
   if (process.env.V6MCP_EDITOR_EXE) {

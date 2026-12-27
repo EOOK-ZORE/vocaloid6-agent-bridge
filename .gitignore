@@ -11,6 +11,7 @@ coverage/
 
 # Local runtime state, snapshots, and watch-folder outputs
 .v6-bridge/
+*.v6-bridge.lock
 snapshots/
 watch/
 tmp/

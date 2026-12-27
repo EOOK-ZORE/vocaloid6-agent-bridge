@@ -602,7 +602,7 @@ const ACTION_DOCS: Record<string, ActionSchemaDoc> = {
 export function handleDescribe(action?: string): ToolResult<Record<string, unknown>> {
   if (action && action.trim().length > 0) {
     const doc = ACTION_DOCS[action.trim()];
-    if (!doc) {
+    if (!doc || !Object.hasOwn(ACTION_DOCS, action.trim())) {
       throw new BridgeError("INVALID_ARGS", `未知 action: ${action}`, {
         details: { availableActions: Object.keys(ACTION_DOCS) },
       });

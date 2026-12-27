@@ -31,6 +31,20 @@
 | `v6_review` | 只读静态工程预检（空音素拦截、重叠、音域、未转汉字提示）与热文件夹 WAV 客观质检 |
 | `v6_editor` | 状态感知唤起 VOCALOID6 打开工作副本，或引导已运行实例执行 `File → Revert` 热重载 |
 
+### 三种接入模式（按客户端能力选）
+
+三种模式共用同一套分发层（`src/tools/dispatch.ts`），乐观锁、phoneme 门禁与快照完全一致：
+
+| 模式 | 启动方式 | 常驻上下文 | 适合 |
+| --- | --- | --- | --- |
+| **Agent CLI**（推荐） | `node dist/src/index.js query/command/...` | 0（按需读 SKILL.md） | Antigravity、Claude Code、Codex、Cursor 等能执行命令的 Agent |
+| **精简 MCP** | `node dist/src/index.js --lite` 或 `V6MCP_TOOL_PROFILE=lite` | 1 个 `v6` 工具（约为完整模式的 30%） | Claude Desktop 等只能走 MCP 的聊天客户端 |
+| **完整 MCP** | `node dist/src/index.js` | 6 个聚合工具 | 需要工具列表里按职责区分工具的客户端 |
+
+- 两种 MCP 模式与 CLI 默认返回**紧凑 JSON**（比缩进格式省约 30% 字符）；需要美化时设 `V6MCP_PRETTY_JSON=1` 或 CLI 加 `--pretty`。
+- CLI 每次调用是独立进程，`writeIntent` 指纹会落盘到 `.v6-bridge/contexts.json`（默认 12 小时有效，`V6MCP_CONTEXT_TTL_MINUTES` 可调）；写前仍会重算 `.vpr` 的 SHA-256，防覆写保护不变。
+- 如需混用（MCP 取指纹、CLI 写入），给 MCP 进程设 `V6MCP_PERSIST_CONTEXTS=1` 并保证两边 `V6MCP_STATE_DIR` 一致。
+
 ## 工作原理
 
 与 Synthesizer V Studio 2 Pro 不同，VOCALOID6 未向外部开放官方实时脚本 API。本项目不采用注入 DLL、解密声库或脆弱 UI 盲点导出路线，而是基于**无损 `.vpr` 文件协同 + 官方 `File → Revert` 热重载 + 手动导出热文件夹回流**构建稳定闭环：
@@ -99,6 +113,24 @@ node dist/src/index.js preflight song.vpr         # 静态工程体检（支持 
 node dist/src/index.js open song.vpr              # 状态与窗口标题感知唤起 VOCALOID6 或输出 Revert/Open 指引
 ```
 
+Agent CLI（与 MCP 等价的读写入口，输出 JSON，退出码 0/1）：
+
+```powershell
+# 1. 读取切片并签发写指纹；完整结果写入文件，终端只打印紧凑摘要（含 contextId）
+node dist/src/index.js query track_notes --project song.vpr --set trackIndex=0 --write --out tmp/notes.json
+# 2. 用脚本在本地生成 ops.json 后一次性原子写入
+node dist/src/index.js command batch --project song.vpr --context <contextId> --args-file ops.json
+# 3. 体检与热重载指引
+node dist/src/index.js review preflight --project song.vpr
+node dist/src/index.js editor open_or_reload --project song.vpr
+```
+
+用 `describe --list` 查看动作名，`describe edit_notes --brief` 查看参数名，省略标志可获取详细说明。`--summary` 只返回顶层摘要，保留警告和写入凭证。`--out` 仅新建状态目录外的 JSON 文件，已有文件会在操作前被拒绝。若操作成功但保存结果失败，标准输出会包含完整结果和警告，请勿重复写入。
+
+同一工程的写操作互斥。收到 `BRIDGE_BUSY` 后等待并重新查询。进程崩溃可能留下工程旁的 `.v6-bridge.lock` 或状态目录内的 `contexts.json.lock`，确认对应 PID 已退出且无人写入后再清理。外部编辑器不遵守此锁，操作期间请勿同时保存。
+
+> Windows PowerShell 5.1 调用外部程序时会吞掉内联 JSON 的双引号，参数请用 `--args-file` / `--args -`（stdin）/ `--set key=value`。
+
 ## 已知限制
 
 - 受限于 VOCALOID6 无官方实时脚本 API，交互模式为「保存 → 改盘 → `Revert` 热重载」的回合制协同，不支持读取编辑器实时选区、控制视口或调用软件原生 `Ctrl+Z`
@@ -120,7 +152,7 @@ vocaloid6-agent-bridge/
 ├── scripts/
 │   └── ci-check.mjs          仓库卫生红线与 CLI --doctor 冒烟校验脚本
 ├── skills/
-│   └── vocaloid6-agent-bridge/SKILL.md  配套 Agent Skill 与 FileRevertCommand 指南
+│   └── vocaloid6-agent-bridge/SKILL.md  Agent CLI 快速指南
 ├── src/
 │   ├── index.ts              CLI / MCP stdio 入口
 │   ├── cli.ts                MCP 宿主挂载自检与 doctor / preflight / inspect / open 轻量 CLI
@@ -153,12 +185,13 @@ vocaloid6-agent-bridge/
 
 | 文档 | 内容 |
 | --- | --- |
+| [milestone-v1.2.md](docs/milestone-v1.2.md) | v1.2 开发进度、真实工程 Token 对照和后续验收计划 |
 | [milestone-v1.0.0.md](docs/milestone-v1.0.0.md) | v1.0.0 阶段性进展总结、真实业务演练复盘与 v1.1+ 后续待完善路线图 |
 | [project-plan.md](docs/project-plan.md) | 完整项目背景、需求边界、架构设计、八大模块规划、分阶段验收标准与 V6 真机实测结论 |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | VPR 6.5.1 归档结构、轨道枚举、`phoneme` 红线、`aiExp` 与 `midiEffects` 规范 |
 | [cross-engine-workflow.md](docs/cross-engine-workflow.md) | 与 `synthv-agent-bridge` 的双向曲谱流转与跨引擎协同指南 |
 | [prompt-cookbook.md](docs/prompt-cookbook.md) | 起稿、精修、三语混唱、和声与干声深度质检提示词示例集 |
-| [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | 配套 Agent Skill（含 `FileRevertCommand` 快捷键配置与 AI 轨调教铁律） |
+| [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Agent CLI 快速指南，快捷键和调教详见[工作流](skills/vocaloid6-agent-bridge/references/workflows.md) |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录与后续迭代规划 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发校验、VPR 6.5.1 开发红线与贡献指南 |
 

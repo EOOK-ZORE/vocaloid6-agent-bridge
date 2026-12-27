@@ -5,6 +5,7 @@ import type { VprMidiEffect } from "./vpr.js";
  */
 
 export type BridgeErrorCode =
+  | "BRIDGE_BUSY"
   | "INVALID_ARGS"
   | "PROJECT_NOT_FOUND"
   | "PROJECT_PARSE_ERROR"

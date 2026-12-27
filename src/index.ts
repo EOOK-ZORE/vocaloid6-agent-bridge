@@ -4,11 +4,12 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { runCliCommand } from "./cli.js";
 import { BridgeRuntime } from "./runtime.js";
-import { createVocaloid6McpServer } from "./server.js";
+import { createVocaloid6McpServer, resolveServerProfile } from "./server.js";
 import { BRIDGE_VERSION } from "./version.js";
 
 async function main(): Promise<void> {
-  const cliArgs = process.argv.slice(2);
+  const { profile, rest } = resolveServerProfile(process.argv.slice(2));
+  const cliArgs = rest;
   const entryPath = path.resolve(fileURLToPath(import.meta.url));
 
   const cliResult = await runCliCommand(cliArgs, { entryPath });
@@ -26,10 +27,12 @@ async function main(): Promise<void> {
   }
 
   const runtime = new BridgeRuntime();
-  const server = createVocaloid6McpServer(runtime);
+  const server = createVocaloid6McpServer(runtime, { profile });
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`[vocaloid6-agent-bridge] MCP stdio server started (v${BRIDGE_VERSION}, VPR 6.5.1 baseline)`);
+  console.error(
+    `[vocaloid6-agent-bridge] MCP stdio server started (v${BRIDGE_VERSION}, VPR 6.5.1 baseline, ${profile} profile)`,
+  );
 }
 
 main().catch((err) => {

@@ -1,3 +1,4 @@
+import { acquireLock } from "../guard/lock.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ScaleName, StructureName } from "../compose/generator.js";
@@ -197,10 +198,11 @@ async function executeGuardedMutation(
   );
 
   // 1. 校验乐观锁 writeIntent contextId 与磁盘 SHA-256
-  await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
+  const token = await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
 
   // 2. 无损读取最新 .vpr，保留写前 sequence 深拷贝与 extraEntries 浅引用列表（音频字节零拷贝）
   const archive = await readVprArchive(projectPath);
+  if (archive.sha256 !== token.fileSha256) throw new BridgeError("STALE_CONTEXT", "读取期间工程已改变。");
   const beforeClone = structuredClone(archive.sequence);
   const beforeExtraEntries = [...archive.extraEntries];
 
@@ -236,19 +238,14 @@ async function executeGuardedMutation(
     afterExtraEntries: archive.extraEntries,
   });
 
-  const written = await writePackedVprAtomic(archive.filePath, packedBuf, packedSha);
-  await runtime.snapshotStore.updateSnapshotAfterHash(
-    archive.filePath,
-    snapshot.snapshotId,
-    written.sha256,
-  );
-
-  // 6. 吊销已消费的旧 contextId，记录最新版本供热文件夹 WAV 自动绑定
-  if (params.contextId) {
-    runtime.contextGuard.consumeContext(params.contextId);
-  }
-  runtime.activeProjectPath = written.filePath;
-  await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+  const written = await writePackedVprAtomic(archive.filePath, packedBuf, packedSha, async () => {
+    await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
+  });
+  const warnings = [...(mutationInfo.warnings ?? [])];
+  await afterCommit(warnings, "吊销写入凭证", () => runtime.contextGuard.consumeContext(token.contextId));
+  await afterCommit(warnings, "更新快照索引", () =>
+    runtime.snapshotStore.updateSnapshotAfterHash(archive.filePath, snapshot.snapshotId, written.sha256));
+  await recordRevision(runtime, written, warnings);
 
   const finalDiff = computeSequenceDiff(
     beforeClone,
@@ -260,9 +257,7 @@ async function executeGuardedMutation(
   const okOpts: { warnings?: string[]; nextStepHint: string } = {
     nextStepHint: REVERT_HINT,
   };
-  if (mutationInfo.warnings && mutationInfo.warnings.length > 0) {
-    okOpts.warnings = mutationInfo.warnings;
-  }
+  if (warnings.length) okOpts.warnings = warnings;
 
   const payload: Record<string, unknown> = {
     action: params.action,
@@ -281,7 +276,44 @@ async function executeGuardedMutation(
   return okResult(payload, okOpts);
 }
 
+// Once the archive has been replaced, maintenance failures must not invite replay.
+async function afterCommit(warnings: string[], label: string, run: () => unknown): Promise<void> {
+  try {
+    await run();
+  } catch (err) {
+    warnings.push(`工程已保存，请勿重复执行。${label}失败: ${String(err)}`);
+  }
+}
+
+async function recordRevision(
+  runtime: BridgeRuntime,
+  written: { filePath: string; sha256: string },
+  warnings: string[],
+): Promise<void> {
+  runtime.activeProjectPath = written.filePath;
+  await afterCommit(warnings, "记录热文件夹版本", () =>
+    runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256));
+}
+
 export async function handleCommand(
+  runtime: BridgeRuntime,
+  params: CommandParams,
+): Promise<ToolResult<Record<string, unknown>>> {
+  const explicit = params.args?.projectPath;
+  const target = (typeof explicit === "string" && explicit.trim()) || runtime.activeProjectPath;
+  if (!target || ["configure_voicebank", "import_template_voicebanks", "export_score"].includes(params.action)) {
+    return executeCommand(runtime, params);
+  }
+  const projectPath = path.resolve(target);
+  const release = acquireLock(`${projectPath}.v6-bridge.lock`);
+  try {
+    return await executeCommand(runtime, params);
+  } finally {
+    release();
+  }
+}
+
+async function executeCommand(
   runtime: BridgeRuntime,
   params: CommandParams,
 ): Promise<ToolResult<Record<string, unknown>>> {
@@ -417,8 +449,8 @@ export async function handleCommand(
     const written = await writeVprArchiveAtomic(absPath, seq, [], {
       audioCompression: runtime.config.audioZipCompression,
     });
-    runtime.activeProjectPath = written.filePath;
-    await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+    const warnings: string[] = [];
+    await recordRevision(runtime, written, warnings);
 
     return okResult(
       {
@@ -429,7 +461,7 @@ export async function handleCommand(
         voice,
         overview: summarizeSequence(seq),
       },
-      { nextStepHint: "新工程已生成，可使用 v6_editor(operation='open_or_reload') 在 VOCALOID6 中打开。" },
+      { warnings, nextStepHint: "新工程已生成，可使用 v6_editor(operation='open_or_reload') 在 VOCALOID6 中打开。" },
     );
   }
 
@@ -532,15 +564,13 @@ export async function handleCommand(
     const written = await writeVprArchiveAtomic(absPath, seq, [], {
       audioCompression: runtime.config.audioZipCompression,
     });
-    runtime.activeProjectPath = written.filePath;
-    await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+    const warnings = [...draft.warnings];
+    await recordRevision(runtime, written, warnings);
 
     const opts: { warnings?: string[]; nextStepHint: string } = {
       nextStepHint: "已生成结构化 AI 轨初稿 .vpr，可用 v6_editor(operation='open_or_reload') 打开试听，或调用 v6_review(operation='preflight') 体检。",
     };
-    if (draft.warnings.length > 0) {
-      opts.warnings = draft.warnings;
-    }
+    if (warnings.length) opts.warnings = warnings;
 
     return okResult(
       {
@@ -758,10 +788,8 @@ export async function handleCommand(
       const written = await writeVprArchiveAtomic(absProjectPath, seq, audioImport.assets, {
         audioCompression: runtime.config.audioZipCompression,
       });
-      runtime.activeProjectPath = written.filePath;
-      await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
-
       const warnings: string[] = [...audioImport.warnings];
+      await recordRevision(runtime, written, warnings);
       if (extracted.skippedIncompatiblePhonemeCount > 0) {
         warnings.push(
           `有 ${extracted.skippedIncompatiblePhonemeCount} 处非标准自定义音素已回退交由 V6 原生 G2PA 重算。`,

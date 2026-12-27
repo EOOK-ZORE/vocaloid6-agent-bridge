@@ -1,30 +1,45 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { BridgeRuntime, runToolSafely } from "./runtime.js";
+import { BridgeRuntime, runToolSafely, stringifyPayload } from "./runtime.js";
 import { handleCommand } from "./tools/command.js";
 import { handleDescribe } from "./tools/describe.js";
+import { BRIDGE_TOOL_NAMES, dispatchBridgeCall, type BridgeCall } from "./tools/dispatch.js";
 import { handleEditor } from "./tools/editor.js";
 import { handleQuery } from "./tools/query.js";
 import { handleReview } from "./tools/review.js";
 import { handleStatus } from "./tools/status.js";
 import { BRIDGE_NAME, BRIDGE_VERSION } from "./version.js";
 
-function toMcpTextResponse(payload: unknown) {
-  return {
+export type McpToolProfile = "full" | "lite";
+
+export interface CreateServerOptions {
+  /** full（默认）= 6 个聚合工具；lite = 单个 v6 工具，工具说明常驻上下文开销最小 */
+  profile?: McpToolProfile;
+}
+
+export function createVocaloid6McpServer(
+  runtime: BridgeRuntime = new BridgeRuntime(),
+  options: CreateServerOptions = {},
+): McpServer {
+  const pretty = runtime.config.prettyJson;
+  const toMcpTextResponse = (payload: unknown) => ({
     content: [
       {
         type: "text" as const,
-        text: JSON.stringify(payload, null, 2),
+        text: stringifyPayload(payload, pretty),
       },
     ],
-  };
-}
+  });
 
-export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRuntime()): McpServer {
   const server = new McpServer({
     name: BRIDGE_NAME,
     version: BRIDGE_VERSION,
   });
+
+  if (options.profile === "lite") {
+    registerLiteTool(server, runtime, toMcpTextResponse);
+    return server;
+  }
 
   // 1. v6_status
   server.tool(
@@ -185,4 +200,55 @@ export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRunt
   );
 
   return server;
+}
+
+
+/**
+ * 精简模式：只注册一个 `v6` 工具，把 6 个聚合工具折叠为 tool 枚举。
+ * 面向 Claude Desktop 等不能执行命令行的聊天客户端；可执行命令行的 Agent 建议直接用 CLI。
+ */
+function registerLiteTool(
+  server: McpServer,
+  runtime: BridgeRuntime,
+  toMcpTextResponse: (payload: unknown) => { content: Array<{ type: "text"; text: string }> },
+): void {
+  server.tool(
+    "v6",
+    "VOCALOID6 .vpr 工程桥（精简模式）。首次使用先调 tool=describe 获取动作目录与协作铁律；describe 带 action 获取该动作参数。改已有工程：query(contextMode=writeIntent) 取 contextId → command 携带 contextId。",
+    {
+      tool: z.enum(BRIDGE_TOOL_NAMES).describe("status / describe / query / command / review / editor"),
+      action: z
+        .string()
+        .max(100)
+        .optional()
+        .describe("query/command 动作名；review/editor 的 operation；describe 的可选动作名"),
+      args: z.record(z.string(), z.unknown()).optional().describe("动作参数对象"),
+      contextId: z.string().min(10).max(128).optional().describe("command 写入已有工程时必需"),
+      contextMode: z.enum(["readOnly", "writeIntent"]).optional().describe("query 专用"),
+      expectedEffect: z.enum(["allowAlreadySatisfied", "mustChange"]).optional().describe("command 专用"),
+      fields: z.array(z.string().max(100)).max(64).optional().describe("query 专用：仅返回指定顶层字段"),
+    },
+    async (input) => {
+      const call: BridgeCall = { tool: input.tool };
+      if (input.action !== undefined) call.action = input.action;
+      if (input.args !== undefined) call.args = input.args;
+      if (input.contextId !== undefined) call.contextId = input.contextId;
+      if (input.contextMode !== undefined) call.contextMode = input.contextMode;
+      if (input.expectedEffect !== undefined) call.expectedEffect = input.expectedEffect;
+      if (input.fields !== undefined) call.fields = input.fields;
+      return toMcpTextResponse(await dispatchBridgeCall(runtime, call));
+    },
+  );
+}
+
+/** 解析 MCP 工具档位：命令行 --lite 优先，其次环境变量 V6MCP_TOOL_PROFILE=lite。 */
+export function resolveServerProfile(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): { profile: McpToolProfile; rest: string[] } {
+  const rest = argv.filter((a) => a !== "--lite" && a !== "--full");
+  if (argv.includes("--lite")) return { profile: "lite", rest };
+  if (argv.includes("--full")) return { profile: "full", rest };
+  const fromEnv = (env.V6MCP_TOOL_PROFILE || "").trim().toLowerCase();
+  return { profile: fromEnv === "lite" ? "lite" : "full", rest };
 }

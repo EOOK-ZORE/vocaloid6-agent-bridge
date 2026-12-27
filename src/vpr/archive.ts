@@ -231,6 +231,7 @@ export async function writePackedVprAtomic(
   filePath: string,
   buffer: Buffer,
   precomputedSha256?: string,
+  beforeReplace?: () => Promise<void>,
 ): Promise<{ filePath: string; sha256: string; sizeBytes: number }> {
   const absPath = path.resolve(filePath);
   const dir = path.dirname(absPath);
@@ -257,6 +258,7 @@ export async function writePackedVprAtomic(
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        await beforeReplace?.();
         await fs.rename(tmpPath, absPath);
         replaced = true;
         break;
