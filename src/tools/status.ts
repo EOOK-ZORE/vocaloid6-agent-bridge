@@ -6,6 +6,7 @@ import type { ToolResult } from "../types/protocol.js";
 import { discoverVoicebanks, readLocalStylePresets } from "../voicebanks/registry.js";
 import { computeFileSha256 } from "../vpr/archive.js";
 import { listAllStylePresets } from "../vpr/structure.js";
+import { BRIDGE_NAME, BRIDGE_VERSION } from "../version.js";
 
 export interface StatusParams {
   includeUnindexedBuiltins?: boolean;
@@ -52,8 +53,8 @@ export async function handleStatus(
   const usableVoicebanks = voicebanks.filter((v) => v.usable);
   return okResult({
     bridge: {
-      name: "vocaloid6-agent-bridge",
-      version: "1.0.0",
+      name: BRIDGE_NAME,
+      version: BRIDGE_VERSION,
       nodeVersion: process.version,
       stateDir: runtime.config.stateDir,
       snapshotsDir: runtime.config.snapshotsDir,

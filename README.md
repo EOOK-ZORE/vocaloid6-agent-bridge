@@ -4,19 +4,19 @@
 
 A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for **VOCALOID6** (`.vpr` / VOCALOID:AI). Through lossless native `.vpr` round-tripping, optimistic concurrency guards, and a `File → Revert` hot-reload workflow, it enables any `stdio` MCP host to safely draft, refine, and audit VOCALOID6 projects—bridging the gap left by VOCALOID6's lack of an official live scripting API and engineering-grade VOCALOID:AI MCP tooling.
 
-[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
+[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.1.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
-> **Current Status**: **v1.0.0 Stable Release (Phase 0–4 complete)** — verified on live **VOCALOID6 `6.12.0.1`** across lossless `.vpr` round-tripping, JA/EN/ZH multilingual singing, AI expression & curve tuning, score import/export (`synthv-agent-bridge` interop), BS.1770 LUFS/LRA audio QC, and deep YIN F0 score-to-audio alignment diagnostics.
+> **Current Status**: **v1.1.0 Stable Release (Phase 0–4 + v1.1 P0–P2 complete)** — verified on live **VOCALOID6 `6.12.0.1`** across lossless `.vpr` round-tripping, JA/EN/ZH multilingual singing, AI expression & curve tuning, native `.svp`/MIDI/MusicXML/VSQX score interop (`synthv-agent-bridge`), audio track & multi-part management, tiered snapshots & atomic `batch` transactions, window-aware reload guidance, lightweight CLI subcommands, and staged audio QC.
 
 ## Core Features
 
-- **Lossless `.vpr` Round-Tripping**: Native modeling of `type: 0` (Classic), `type: 1` (Audio, read-only protected), and `type: 2` (VOCALOID:AI) tracks with 100% pass-through preservation of unknown JSON fields and bundled `Project/Audio/` assets
-- **Guarded Editing & Local Undo Stack**: Read/write separation (`readOnly` / `writeIntent`) with SHA-256 state fingerprinting (`contextId`), automatic pre-write snapshots, atomic file replacement, diff previews, and one-step rollback
-- **Dual-Channel Voicebank Registry**: Automatic Windows registry discovery for installed third-party/extension V6 AI voicebanks, paired with a local template `.vpr` scan to register built-in encrypted `.vtb2` voices (e.g., HARUKA / AKITO / SARAH / ALLEN)
-- **VOCALOID:AI Expression & Curve Tuning**: Support for all 12 note-level `aiExp` parameters, `isAiVibratoEnabled`, part-level `VoiceColor(S5*)`, `Take`, `Breath`, `SingingSkill`, and bounded range-based automation curve edits
+- **Lossless `.vpr` Round-Tripping & Audio Track Management**: Native modeling of `type: 0` (Classic), `type: 1` (Audio, with anti-clipping 16-bit PCM WAV import, resampling, mix controls & orphan asset cleanup), and `type: 2` (VOCALOID:AI) tracks with 100% pass-through preservation of unknown JSON fields and bundled `Project/Audio/` assets
+- **Guarded Editing, Tiered Snapshots & Atomic `batch` Transactions**: Read/write separation (`readOnly` / `writeIntent`) with SHA-256 state fingerprinting (`contextId`), lightweight `json_delta` tiered snapshots + CAS audio blobs for large projects, single-`contextId` `batch` transactions (up to 50 steps), atomic file replacement, diff previews, and one-step rollback
+- **Dual-Channel Voicebank & Style Registry**: Automatic Windows registry discovery for installed third-party/extension V6 AI voicebanks, paired with single-file or recursive directory template `.vpr` scanning for built-in encrypted `.vtb2` voices, Style preset dictionaries (`stylePresetID` / `midiEffects`), and per-voicebank comfort pitch ranges
+- **VOCALOID:AI Expression, Structure & Curve Tuning**: Support for all 12 note-level `aiExp` parameters, `isAiVibratoEnabled`, part-level `VoiceColor(S5*)`, `Take`, `Breath`, `SingingSkill`, multi-part structural commands (`add_track`, `create_part`, `split_part`, `set_style`, `transpose`), and bounded range-based automation curve edits
 - **Staged Multi-Language Alignment (JA → EN → ZH)**: Leverages VOCALOID6's native `G2PAManager_*` via verified non-empty placeholder + `isProtected: false` rules (with `isProtected: true` for explicit phoneme locks) and note-level `langID` (`0` / `1` / `4`) for in-part multilingual singing
-- **Lightweight Drafting & Score Import**: Retains pure-TypeScript rule/structure drafting in early phases (external neural models such as MIDI-GPT remain optional decoupled providers with no PyTorch hard dependency), plus inspect-before-import support for MIDI, MusicXML, and VSQX
-- **Two-Stage Objective Audio QC**: Watch-folder monitoring for manually exported dry vocal WAVs—starting with lightweight metrics (duration, silence ratio, peak/clipping, LUFS/LRA), then expanding to score-to-audio F0 pitch deviation and onset/offset timing deviation analysis
+- **Lightweight Drafting & Cross-Engine Score Import**: Retains pure-TypeScript rule/structure drafting (external neural models such as MIDI-GPT remain optional decoupled providers with no PyTorch hard dependency), plus inspect-before-import support for native Synthesizer V (`.svp`), MIDI, MusicXML, and VSQX
+- **Two-Stage Objective Audio QC & Lightweight CLI**: Watch-folder monitoring for manually exported dry vocal WAVs (BS.1770 LUFS/LRA + YIN F0 pitch/timing alignment diagnostics), paired with `doctor` / `inspect` / `preflight` / `open` CLI subcommands and window-title-aware VOCALOID6 reload guidance
 
 ### Aggregated Tool Surface
 
@@ -76,6 +76,7 @@ Confirmed on a live **VOCALOID6 `6.12.0.1`** host; all implementation phases mus
 | **Phase 2** | Full V6 AI parameters (`aiExp` / `VoiceColor(S5*)` / `Take` / `Breath`) & range curves, fine Japanese alignment, English support, score import & harmony tracks | Done (v0.2.0, live V6 verified) |
 | **Phase 3** | Static preflight diagnostics, watch-folder lightweight audio QC (duration/silence/clipping/LUFS), Chinese & multilingual singing, decoupled external composer hook | Done (v0.3.0, live trilingual V6 verified) |
 | **Phase 4** | Score-to-audio alignment analysis (F0 pitch & timing deviation), Agent Skill guidelines, cross-engine workflow with `synthv-agent-bridge` | Done (v1.0.0) |
+| **v1.1 (P0–P2)** | Audio track management & anti-clipping WAV import, native `.svp` importer, multi-part structural commands, tiered snapshots & `batch` tx, Style preset & comfort-range registry, window-aware `v6_editor`, and CLI subcommands | Done (v1.1.0) |
 
 ### Quick Start & Scripts
 
@@ -109,25 +110,39 @@ node dist/src/index.js open song.vpr              # Window-title-aware VOCALOID6
 
 ```
 vocaloid6-agent-bridge/
+├── .github/                  CI matrix workflow, issue/PR templates & Dependabot config
 ├── docs/
+│   ├── cross-engine-workflow.md  Bidirectional collaboration guide with synthv-agent-bridge
+│   ├── milestone-v1.0.0.md   v1.0.0 summary, live workflow findings & v1.1 delivery status
 │   ├── project-plan.md       Project plan & verified V6.12.0.1 / VPR 6.5.1 baseline (简体中文)
+│   ├── prompt-cookbook.md    Prompt examples for drafting, tuning, multilingual & audio QC
 │   └── vpr-6.5.1-schema.md   Verified VPR 6.5.1 format & guardrails specification
+├── scripts/
+│   └── ci-check.mjs          Repository hygiene & CLI --doctor smoke verification
+├── skills/
+│   └── vocaloid6-agent-bridge/SKILL.md  Companion Agent Skill & FileRevertCommand guide
 ├── src/
 │   ├── index.ts              CLI / MCP stdio entry
-│   ├── cli.ts                MCP host registration diagnostics & doctor / preflight / inspect / open CLI subcommands
+│   ├── cli.ts                MCP host registration diagnostics & doctor / preflight / inspect / open CLI
 │   ├── server.ts             McpServer registering the 6 aggregated tools
-│   ├── runtime.ts            Runtime container, active project binding, error formatting
-│   ├── config.ts             Externalized environment & state directory config
+│   ├── runtime.ts            Runtime container, active project binding & unified error envelope
+│   ├── config.ts             Externalized environment, ZIP policy & state directory config
+│   ├── version.ts            Single-source package version loader
 │   ├── types/                VPR 6.5.1 schema-tolerant & protocol types
-│   ├── vpr/                  Lossless ZIP archive, phoneme gate, builder, slice projection & diff
-│   ├── guard/                Optimistic SHA-256 context guard & local snapshot/rollback store
-│   ├── voicebanks/           Dual-channel registry (Windows registry + template .vpr cache)
-│   ├── lyrics/               P0 Japanese mora prep & G2PA helper
-│   ├── compose/              Pure-TS structured melody drafting
-│   ├── review/               Static preflight diagnostics & lightweight PCM WAV QC
-│   ├── editor/               State-aware VOCALOID6 launcher & File → Revert guidance
+│   ├── vpr/                  Lossless ZIP archive, audio tracks, structural edits, phoneme gate & diff
+│   ├── guard/                Optimistic SHA-256 context guard & tiered local snapshot/CAS rollback store
+│   ├── voicebanks/           Dual-channel registry (Windows registry + template/Style/comfort-range cache)
+│   ├── lyrics/               JA/EN/ZH alignment, kanji/pinyin preprocessing & G2PA helper
+│   ├── tuning/               VOCALOID:AI 12-param aiExp, midiEffects & bounded range curve transforms
+│   ├── harmony/              Diatonic harmony AI track generator
+│   ├── score/                Native .svp, MIDI, MusicXML, VSQX import & SMF MIDI export
+│   ├── compose/              Pure-TS structured melody drafting & pluggable external HTTP provider
+│   ├── review/               Static preflight diagnostics, watch-folder BS.1770 QC & YIN F0 alignment
+│   ├── editor/               Window-title-aware VOCALOID6 launcher & File → Revert/Open guidance
 │   └── tools/                v6_status / v6_describe / v6_query / v6_command / v6_review / v6_editor
 ├── tests/                    Vitest unit tests, stdio MCP e2e tests & sanitized .vpr fixture
+├── CHANGELOG.md              Release history
+├── CONTRIBUTING.md           Local verification workflow & VPR 6.5.1 guardrails
 ├── package.json              Node.js 20+ ESM package config
 ├── tsconfig.json             Strict TypeScript compiler config
 ├── vitest.config.ts          Vitest config

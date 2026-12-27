@@ -7,6 +7,7 @@ import { handleEditor } from "./tools/editor.js";
 import { handleQuery } from "./tools/query.js";
 import { handleReview } from "./tools/review.js";
 import { handleStatus } from "./tools/status.js";
+import { BRIDGE_NAME, BRIDGE_VERSION } from "./version.js";
 
 function toMcpTextResponse(payload: unknown) {
   return {
@@ -21,8 +22,8 @@ function toMcpTextResponse(payload: unknown) {
 
 export function createVocaloid6McpServer(runtime: BridgeRuntime = new BridgeRuntime()): McpServer {
   const server = new McpServer({
-    name: "vocaloid6-agent-bridge",
-    version: "1.0.0",
+    name: BRIDGE_NAME,
+    version: BRIDGE_VERSION,
   });
 
   // 1. v6_status

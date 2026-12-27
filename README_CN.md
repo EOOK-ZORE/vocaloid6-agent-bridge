@@ -4,19 +4,19 @@
 
 面向 **VOCALOID6**（`.vpr` / VOCALOID:AI）的本地 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 服务器。通过无损读写原生 `.vpr` 工程、乐观锁防覆写保护与 `File → Revert` 热重载工作流，让任意 `stdio` MCP 客户端能够安全地参与 VOCALOID6 起稿、微创精修与导出干声质检——用于补足 VOCALOID6 缺乏官方实时脚本 API、社区缺少工程化 AI 轨 MCP 支持的缺口。
 
-[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
+[![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.1.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
-> **当前状态**：**v1.0.0 稳定版（Phase 0–4 全部交付并验收）**——已通过自动化测试套件与 **VOCALOID6 `6.12.0.1`** 真机全链路实测，覆盖无损 `.vpr` 往返、日/英/中三语混唱、AI 表现力与局部曲线、曲谱双向流转（跨 `synthv-agent-bridge`）、BS.1770 响度质检与 YIN F0 乐谱—音频深度对齐分析。
+> **当前状态**：**v1.1.0 稳定版（Phase 0–4 + v1.1 P0–P2 全部交付并验收）**——已通过自动化测试套件与 **VOCALOID6 `6.12.0.1`** 真机全链路实测，覆盖无损 `.vpr` 往返、日/英/中三语混唱、AI 表现力与局部曲线、原生 `.svp`/MIDI/MusicXML/VSQX 曲谱流转（跨 `synthv-agent-bridge`）、音频轨与多 Part 结构管理、大工程分层快照与 `batch` 原子事务、窗口标题感知重载、轻量 CLI 子命令及两阶段干声质检。
 
 ## 核心功能
 
-- **`.vpr` 无损双向读写**：原生建模 `type: 0`（经典轨）、`type: 1`（音频轨，默认只读保护）与 `type: 2`（VOCALOID:AI 轨），100% 透传未知 JSON 字段与 `Project/Audio/` 附属素材
-- **安全编辑与本地撤销栈**：读写分离（`readOnly` / `writeIntent`）+ 文件 SHA-256 指纹乐观锁（`contextId`），每次写入自动生成快照并原子落盘，支持 Diff 预览与一键回滚
-- **双通道声库索引**：自动读取 Windows 注册表识别本机扩展 V6 AI 声库，辅以本地模板 `.vpr` 采集法补全内置加密 `.vtb2` 声库（如 HARUKA / AKITO / SARAH / ALLEN）
-- **V6 AI 表现力与曲线精调**：支持 12 项 Note 级 `aiExp`、`isAiVibratoEnabled`、Part 级 `VoiceColor(S5*)`、`Take`、`Breath`、`SingingSkill` 及区间局部自动化曲线操作
+- **`.vpr` 无损双向读写与音频轨管理**：原生建模 `type: 0`（经典轨）、`type: 1`（音频轨，支持 16/24/32-bit PCM 与 32-bit Float WAV 防削波转码导入、重采样、轨混音及孤立音频清理）与 `type: 2`（VOCALOID:AI 轨），100% 透传未知 JSON 字段与 `Project/Audio/` 附属素材
+- **安全编辑、分层快照与 `batch` 原子事务**：读写分离（`readOnly` / `writeIntent`）+ 文件 SHA-256 指纹乐观锁（`contextId`），大音频工程自动启用轻量 `json_delta` 分层快照与内容寻址 `blobs/` 去重，支持单 `contextId` 最多 50 步 `batch` 原子事务、Diff 预览与一键回滚
+- **双通道声库与 Style 预设索引**：自动读取 Windows 注册表识别本机扩展 V6 AI 声库，辅以单文件或递归目录扫描模板 `.vpr` 采集内置加密 `.vtb2` 声库、Style 预设字典（`stylePresetID` / `midiEffects`）及分声库舒适音域
+- **V6 AI 表现力、结构命令与曲线精调**：支持 12 项 Note 级 `aiExp`、`isAiVibratoEnabled`、Part 级 `VoiceColor(S5*)`、`Take`、`Breath`、`SingingSkill`、多 Part 结构管理命令（`add_track` / `create_part` / `split_part` / `set_style` / `transpose`）及区间局部自动化曲线操作
 - **分阶段多语种对齐（日 → 英 → 中）**：依托 V6 原生 `G2PAManager_*` 自动音素生成与 `isProtected` 显式锁定机制，结合 Note 级 `langID`（`0` / `1` / `4`）支持同 Part 多语种混唱
-- **前期轻量自动作曲与曲谱导入**：前期保留纯 TypeScript 轻量规则/结构化旋律起稿（外部模型如 MIDI-GPT 仅作可插拔扩展口，不强绑 PyTorch），支持 MIDI / MusicXML / VSQX 体检预览与单声部安全导入
-- **两阶段音频客观质检**：通过热文件夹监听手动导出的干声 WAV——前期交付轻量版（时长、静音、削波、LUFS），后期扩展「乐谱—音频」F0 音高偏差与起止时值偏差分析
+- **轻量自动作曲与跨引擎曲谱导入**：保留纯 TypeScript 轻量规则/结构化旋律起稿（外部模型如 MIDI-GPT 仅作可插拔扩展口，不强绑 PyTorch），支持 Synthesizer V 原生 `.svp` 及 MIDI / MusicXML / VSQX 体检预览与单声部安全导入
+- **两阶段音频客观质检与轻量 CLI**：通过热文件夹监听手动导出的干声 WAV（BS.1770 LUFS/LRA 轻量质检 + YIN F0 乐谱—音频深度对齐），并配套 `doctor` / `inspect` / `preflight` / `open` 轻量 CLI 与窗口标题感知热重载指引
 
 ### 聚合工具面
 
@@ -76,6 +76,7 @@ MCP Host (Claude Code / Codex / Antigravity)
 | **Phase 2** | 完整 V6 AI 参数（`aiExp` / `VoiceColor(S5*)` / `Take` / `Breath`）与局部曲线、日文精细对齐、英语拓展、曲谱导入与和声轨 | 已完成 (v0.2.0，真机三场景已验收) |
 | **Phase 3** | 静态工程预检、热文件夹轻量音频质检（时长/静音/削波/LUFS）、中文与三语混唱、外部作曲模型扩展口 | 已完成 (v0.3.0，真机三语混唱已验收) |
 | **Phase 4** | 「乐谱—音频」深度分析（F0 音高偏差 + 时值偏差）、配套 Agent Skill、与 `synthv-agent-bridge` 跨引擎协作工作流 | 已完成 (v1.0.0) |
+| **v1.1 (P0–P2)** | 音频轨导入防削波与轨混音、原生 `.svp` 导入、多 Part 结构命令与移调、大工程分层快照与 `batch` 事务、Style 字典与舒适音域采集、窗口标题感知 `v6_editor` 与轻量 CLI | 已完成 (v1.1.0) |
 
 ### 快速启动与脚本
 
@@ -109,25 +110,39 @@ node dist/src/index.js open song.vpr              # 状态与窗口标题感知�
 
 ```
 vocaloid6-agent-bridge/
+├── .github/                  CI 多平台矩阵工作流、Issue/PR 模板与 Dependabot 配置
 ├── docs/
+│   ├── cross-engine-workflow.md  与 synthv-agent-bridge 跨引擎双向协作指南
+│   ├── milestone-v1.0.0.md   v1.0.0 阶段总结、真实场景复盘与 v1.1 交付状态
 │   ├── project-plan.md       项目方案策划书（含 V6.12.0.1 / VPR 6.5.1 实测基线）
+│   ├── prompt-cookbook.md    起稿、精修、三语混唱与深度质检提示词示例集
 │   └── vpr-6.5.1-schema.md   VPR 6.5.1 格式规范与写入铁律参考
+├── scripts/
+│   └── ci-check.mjs          仓库卫生红线与 CLI --doctor 冒烟校验脚本
+├── skills/
+│   └── vocaloid6-agent-bridge/SKILL.md  配套 Agent Skill 与 FileRevertCommand 指南
 ├── src/
 │   ├── index.ts              CLI / MCP stdio 入口
-│   ├── cli.ts                MCP 宿主挂载自检与 doctor / preflight / inspect / open 轻量 CLI 子命令
+│   ├── cli.ts                MCP 宿主挂载自检与 doctor / preflight / inspect / open 轻量 CLI
 │   ├── server.ts             注册 6 个聚合 MCP 工具
 │   ├── runtime.ts            运行时容器、活动工程绑定与统一错误封包
-│   ├── config.ts             环境变量与本地状态目录配置
+│   ├── config.ts             环境变量、ZIP 压缩策略与本地状态目录配置
+│   ├── version.ts            单一来源包版本读取模块
 │   ├── types/                VPR 6.5.1 宽容透传类型与协议类型
-│   ├── vpr/                  无损 ZIP 归档、phoneme 门禁、构建器、切片投影与 Diff
-│   ├── guard/                SHA-256 乐观锁上下文与本地快照回滚栈
-│   ├── voicebanks/           双通道声库索引（Windows 注册表 + 模板 .vpr 缓存）
-│   ├── lyrics/               P0 日文切拍预处理与 G2PA 协同
-│   ├── compose/              纯 TS 轻量结构化旋律起稿
-│   ├── review/               静态工程预检与轻量 PCM WAV 客观质检
-│   ├── editor/               VOCALOID6 状态感知唤起与 File → Revert 指引
+│   ├── vpr/                  无损 ZIP 归档、音频轨导入混音、多 Part 结构管理、phoneme 门禁与 Diff
+│   ├── guard/                SHA-256 乐观锁上下文与分层快照/CAS 音频回滚栈
+│   ├── voicebanks/           双通道声库索引（Windows 注册表 + 模板/Style/舒适音域缓存）
+│   ├── lyrics/               日/英/中词曲对齐、汉字/拼音预处理与 G2PA 协同
+│   ├── tuning/               VOCALOID:AI 12 项 aiExp、midiEffects 与区间局部曲线变换
+│   ├── harmony/              自然调内和声 AI 轨生成
+│   ├── score/                原生 .svp、MIDI、MusicXML、VSQX 导入与 SMF MIDI 导出
+│   ├── compose/              纯 TS 轻量结构化起稿与可插拔外部 HTTP 作曲 Provider
+│   ├── review/               静态工程预检、热文件夹 BS.1770 质检与 YIN F0 乐谱—音频对齐
+│   ├── editor/               窗口标题感知 VOCALOID6 唤起与 File → Revert/Open 指引
 │   └── tools/                v6_status / v6_describe / v6_query / v6_command / v6_review / v6_editor
 ├── tests/                    Vitest 单元测试、MCP stdio 端到端测试与脱敏 .vpr 夹具
+├── CHANGELOG.md              版本变更记录
+├── CONTRIBUTING.md           本地开发校验与 VPR 6.5.1 工程红线
 ├── package.json              Node.js 20+ ESM 工程配置
 ├── tsconfig.json             TypeScript 严格编译配置
 ├── vitest.config.ts          Vitest 测试配置

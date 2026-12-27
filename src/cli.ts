@@ -11,8 +11,9 @@ import { handleQuery } from "./tools/query.js";
 import { handleReview } from "./tools/review.js";
 import { handleStatus } from "./tools/status.js";
 import { BridgeError } from "./types/protocol.js";
+import { BRIDGE_VERSION } from "./version.js";
 
-export const CLI_VERSION = "1.0.0";
+export const CLI_VERSION = BRIDGE_VERSION;
 
 export type McpConfigCheckStatus =
   | "registered_ok"
