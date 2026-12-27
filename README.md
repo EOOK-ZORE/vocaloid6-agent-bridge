@@ -4,9 +4,9 @@
 
 A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for **VOCALOID6** (`.vpr` / VOCALOID:AI). Through lossless native `.vpr` round-tripping, optimistic concurrency guards, and a `File → Revert` hot-reload workflow, it enables any `stdio` MCP host to safely draft, refine, and audit VOCALOID6 projects—bridging the gap left by VOCALOID6's lack of an official live scripting API and engineering-grade VOCALOID:AI MCP tooling.
 
-![status](https://img.shields.io/badge/status-Phase%200%20Planning-yellow) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
+![status](https://img.shields.io/badge/status-v1.0.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
-> **Current Status**: **Phase 0 (Architecture & Scaffolding)**. No runnable MCP server implementation has been published yet. For full requirements, scope boundaries, and verified host findings, see the [Project Plan (简体中文)](docs/project-plan.md).
+> **Current Status**: **v1.0.0 Stable Release (Phase 0–4 complete)** — verified on live **VOCALOID6 `6.12.0.1`** across lossless `.vpr` round-tripping, JA/EN/ZH multilingual singing, AI expression & curve tuning, score import/export (`synthv-agent-bridge` interop), BS.1770 LUFS/LRA audio QC, and deep YIN F0 score-to-audio alignment diagnostics.
 
 ## Planned Features
 
@@ -71,18 +71,21 @@ Confirmed on a live **VOCALOID6 `6.12.0.1`** host; all implementation phases mus
 
 | Phase | Milestone | Status |
 | --- | --- | --- |
-| **Phase 0** | TypeScript repo scaffolding, dependency setup, full AI controller enum check, sanitized `.vpr` fixtures | In Progress |
-| **Phase 1 (MVP)** | Lossless `.vpr` round-trip, 6 aggregated MCP tools, optimistic lock & snapshots, dual-channel voicebank index, Japanese drafting & basic editing | Planned |
-| **Phase 2** | Full V6 AI parameters (`aiExp` / `VoiceColor(S5*)` / `Take` / `Breath`) & range curves, fine Japanese alignment, English support, score import & harmony tracks | Planned |
-| **Phase 3** | Static preflight diagnostics, watch-folder lightweight audio QC (duration/silence/clipping/LUFS), Chinese & multilingual singing, decoupled external composer hook | Planned |
-| **Phase 4** | Score-to-audio alignment analysis (F0 pitch & timing deviation), Agent Skill guidelines, cross-engine workflow with `synthv-agent-bridge` | Planned |
+| **Phase 0** | TypeScript repo scaffolding, dependency setup, VPR 6.5.1 schema spec, sanitized `.vpr` fixtures | Done |
+| **Phase 1 (MVP)** | Lossless `.vpr` round-trip, 6 aggregated MCP tools, optimistic lock & snapshots, dual-channel voicebank index, Japanese drafting & basic editing | Done (v0.1.0) |
+| **Phase 2** | Full V6 AI parameters (`aiExp` / `VoiceColor(S5*)` / `Take` / `Breath`) & range curves, fine Japanese alignment, English support, score import & harmony tracks | Done (v0.2.0, live V6 verified) |
+| **Phase 3** | Static preflight diagnostics, watch-folder lightweight audio QC (duration/silence/clipping/LUFS), Chinese & multilingual singing, decoupled external composer hook | Done (v0.3.0, live trilingual V6 verified) |
+| **Phase 4** | Score-to-audio alignment analysis (F0 pitch & timing deviation), Agent Skill guidelines, cross-engine workflow with `synthv-agent-bridge` | Done (v1.0.0) |
 
-### Scripts (Available after Phase 0 dependency setup)
+### Quick Start & Scripts
 
 ```powershell
+npm install
 npm run typecheck   # Strict TypeScript type-checking
 npm run build       # Compile to dist/
-npm test            # Run Vitest unit & fixture regression tests
+npm test            # Run Vitest unit & stdio MCP e2e tests
+npm run doctor      # Inspect local VOCALOID6 & registry voicebanks
+npm start           # Start MCP stdio server
 ```
 
 ## Known Limitations
@@ -97,16 +100,27 @@ npm test            # Run Vitest unit & fixture regression tests
 ```
 vocaloid6-agent-bridge/
 ├── docs/
-│   └── project-plan.md       Project plan & verified V6.12.0.1 / VPR 6.5.1 baseline (简体中文)
-├── src/                      (Planned) TypeScript source (protocol / VPR engine / alignment / QC)
-├── tests/                    (Planned) Unit tests & sanitized .vpr regression fixtures
+│   ├── project-plan.md       Project plan & verified V6.12.0.1 / VPR 6.5.1 baseline (简体中文)
+│   └── vpr-6.5.1-schema.md   Verified VPR 6.5.1 format & guardrails specification
+├── src/
+│   ├── index.ts              CLI / MCP stdio entry (--doctor supported)
+│   ├── server.ts             McpServer registering the 6 aggregated tools
+│   ├── runtime.ts            Runtime container, active project binding, error formatting
+│   ├── config.ts             Externalized environment & state directory config
+│   ├── types/                VPR 6.5.1 schema-tolerant & protocol types
+│   ├── vpr/                  Lossless ZIP archive, phoneme gate, builder, slice projection & diff
+│   ├── guard/                Optimistic SHA-256 context guard & local snapshot/rollback store
+│   ├── voicebanks/           Dual-channel registry (Windows registry + template .vpr cache)
+│   ├── lyrics/               P0 Japanese mora prep & G2PA helper
+│   ├── compose/              Pure-TS structured melody drafting
+│   ├── review/               Static preflight diagnostics & lightweight PCM WAV QC
+│   ├── editor/               State-aware VOCALOID6 launcher & File → Revert guidance
+│   └── tools/                v6_status / v6_describe / v6_query / v6_command / v6_review / v6_editor
+├── tests/                    Vitest unit tests, stdio MCP e2e tests & sanitized .vpr fixture
 ├── package.json              Node.js 20+ ESM package config
 ├── tsconfig.json             Strict TypeScript compiler config
-├── .editorconfig
-├── .gitignore
-├── LICENSE                   MIT License
-├── README.md                 English documentation (homepage)
-└── README_CN.md              简体中文文档
+├── vitest.config.ts          Vitest config
+└── LICENSE                   MIT License
 ```
 
 ## Documentation
@@ -114,6 +128,10 @@ vocaloid6-agent-bridge/
 | Document | Contents |
 | --- | --- |
 | [project-plan.md](docs/project-plan.md) | Full background, scope boundaries, architecture, 8-module breakdown, phased acceptance criteria, and live V6 findings (简体中文) |
+| [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | Verified VPR 6.5.1 archive structure, track types, phoneme gate, `aiExp` and `midiEffects` reference |
+| [cross-engine-workflow.md](docs/cross-engine-workflow.md) | Bidirectional score exchange & collaboration workflow with `synthv-agent-bridge` |
+| [prompt-cookbook.md](docs/prompt-cookbook.md) | Ready-to-use prompt examples for drafting, tuning, multilingual singing, and deep audio QC |
+| [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Companion Agent Skill with `FileRevertCommand` shortcut setup and AI tuning guardrails |
 
 ## Acknowledgements & License
 
