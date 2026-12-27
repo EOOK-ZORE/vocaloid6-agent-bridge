@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+
+# Local runtime state, snapshots, and watch-folder outputs
+.v6-bridge/
+snapshots/
+watch/
+tmp/
+
+# Local private VOCALOID projects, voicebank data, and audio renders
+# (Explicitly allow sanitized fixtures under tests/fixtures/ if added later)
+*.vpr
+*.vsqx
+*.wav
+*.flac
+*.mp3
+!tests/fixtures/**/*.vpr
+!tests/fixtures/**/*.vsqx
+
+# Environment & local config
+.env
+.env.local
+.env.*.local
+config.local.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
+npm-debug.log*

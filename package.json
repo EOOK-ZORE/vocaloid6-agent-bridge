@@ -1,0 +1,29 @@
+{
+  "name": "vocaloid6-agent-bridge",
+  "version": "0.0.1",
+  "private": true,
+  "description": "A local, agent-native MCP server for VOCALOID6 (.vpr / VOCALOID:AI) with lossless round-tripping, guarded editing, and staged audio QC.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EOOK-ZORE/vocaloid6-agent-bridge.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "vocaloid",
+    "vocaloid6",
+    "vpr",
+    "audio",
+    "music"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run"
+  }
+}
