@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-28
+
 ### Added (v1.1 P0 — Complete Cover & Multi-Part Production Loop)
 - **Audio Track Management (`src/vpr/audio-track.ts`)**: Added `add_audio_track`, `remove_audio_track`, and `set_track_mix` actions supporting 16/24/32-bit PCM & 32-bit IEEE Float WAV conversion to native 16-bit PCM with automatic peak anti-clipping, linear resampling, millisecond `region.end` calculation, orphan `Project/Audio/*.wav` pruning, and faster WAV ZIP packing (`DEFLATE level 1`).
 - **Native Synthesizer V (`.svp`) Importer (`src/score/svp.ts`)**: Added zero-dependency `.svp` parser to `inspect_score` and `import_score`, preserving multi-section note groups as non-overlapping named VPR parts, mapping safe Japanese phoneme overrides (`w a`, `o`, `M`, `N\`, `Sil`), and optionally importing linked instrumental/reference audio tracks with anti-clipping protection. Fixed default `import_score` handling of `"-"` extensions and Japanese sokuon `"っ"` (`Sil`).
@@ -20,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added (v1.1 P2 — Window-Aware Editor Guidance & CLI Diagnostics)
 - **Window-Title-Aware `v6_editor` (`src/editor/vocaloid6.ts`, `src/tools/editor.ts`)**: Added UTF-8 Windows `MainWindowTitle` detection for running `VOCALOID6.exe` processes (with `tasklist.exe` fallback), distinguishing `target_open` (with unsaved `*` warning and `File → Revert` guidance), `other_project_open` / `untitled_open` (`File → Open` guidance to prevent misleading `Revert`), and `unknown`; surfaced `activeWindowTitle` in `v6_status` and `revert_guide`.
 - **MCP Host Registration Self-Check & Lightweight CLI Subcommands (`src/cli.ts`, `src/index.ts`)**: Enhanced `doctor` / `--doctor` to automatically inspect common MCP host config files (Antigravity, Gemini CLI, Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, plus `--config <path>`) for missing/disabled/mismatched registrations; added `preflight <file.vpr>` (with `--strict` exit-code gating), `inspect <file.vpr|score>`, and `open <file.vpr>` CLI subcommands with `--json` output while keeping default zero-arg MCP `stdio` startup unchanged.
+
+### Changed
+- **Unified Version Source & Repository Hygiene (`src/version.ts`, `.github/dependabot.yml`, `.github/workflows/ci.yml`)**: Consolidated runtime, CLI, and MCP server version reporting to read directly from `package.json`; upgraded `zod` to `^4.6.7` and GitHub Actions (`actions/checkout`, `actions/setup-node`) to `v7`; grouped Dependabot updates and pinned `@types/node` / `typescript` / `vitest` major upgrades to keep branch noise low and Node 20/22 LTS type safety intact.
 
 ## [1.0.0] - 2026-12-27
 

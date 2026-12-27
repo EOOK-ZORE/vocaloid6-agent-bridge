@@ -5,6 +5,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { runCliCommand } from "./cli.js";
 import { BridgeRuntime } from "./runtime.js";
 import { createVocaloid6McpServer } from "./server.js";
+import { BRIDGE_VERSION } from "./version.js";
 
 async function main(): Promise<void> {
   const cliArgs = process.argv.slice(2);
@@ -28,7 +29,7 @@ async function main(): Promise<void> {
   const server = createVocaloid6McpServer(runtime);
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[vocaloid6-agent-bridge] MCP stdio server started (v1.0.0, VPR 6.5.1 baseline)");
+  console.error(`[vocaloid6-agent-bridge] MCP stdio server started (v${BRIDGE_VERSION}, VPR 6.5.1 baseline)`);
 }
 
 main().catch((err) => {

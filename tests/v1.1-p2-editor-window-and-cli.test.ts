@@ -301,7 +301,10 @@ describe("P2-2: MCP 宿主挂载自检与轻量 CLI 子命令 (doctor / prefligh
 
     const verRes = await runCliCommand(["--version"]);
     expect(verRes?.exitCode).toBe(0);
-    expect(verRes?.stdout).toContain("vocaloid6-agent-bridge");
+    const pkg = JSON.parse(await fs.readFile(path.resolve(process.cwd(), "package.json"), "utf8")) as {
+      version: string;
+    };
+    expect(verRes?.stdout).toContain(`vocaloid6-agent-bridge v${pkg.version}`);
 
     // 2. doctor / --doctor --json（包含 mcpRegistration）
     const cfgPath = path.join(dir, "mcp_config.json");
