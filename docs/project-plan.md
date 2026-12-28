@@ -1,5 +1,7 @@
 # vocaloid6-agent-bridge 项目方案策划书
 
+> **归档说明**：本文为项目初期立项蓝图（Phase 0–4 策划基线）。自 `v1.2` 起项目已收紧核心边界并移出部分规则/创意堆料模块，现行架构与能力面请以 [README_CN.md](../README_CN.md) 与 [ideas-and-deferred.md](ideas-and-deferred.md) 为准。
+
 > **文档状态**：真机实测基线版（v0.3 — 战略路线、功能范围与 B1–B4 核心技术实测已全部闭环）  
 > **实测宿主基线**：VOCALOID6 Editor `6.12.0.1`（`.vpr` 格式版本 `6.5.1`），本机实测验证环境  
 > **仓库策略**：独立新建 TypeScript (Node.js) 仓库，清洁室独立实现，采用 **MIT License**  

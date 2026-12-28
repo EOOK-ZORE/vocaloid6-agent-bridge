@@ -18,7 +18,7 @@ npm run doctor    # 自检本机 VOCALOID6 与声库环境
 1. **绝不违反 VPR `phoneme` 红线**：写入 `.vpr` 的每个音符都必须带有非空 `phoneme`（常规通过 `"a"` + `isProtected: false` 触发官方 G2PA，显式覆写时设 `isProtected: true`），严禁空串 `""`、`null` 或省略键。
 2. **保持无损往返**：不得丢弃 `Project/sequence.json` 中的未知字段，也不得丢失 `Project/Audio/` 中的既有音频资产。
 3. **禁止提交私人与受版权保护素材**：仓库内严禁提交私人 `.vpr` 工程、商业声库数据、激活信息或受版权保护的音频文件（仅允许最小化脱敏夹具位于 `tests/fixtures/`）。
-4. **保持聚合工具边界**：新增能力优先作为现有 6 个聚合工具（`v6_status` / `v6_describe` / `v6_query` / `v6_command` / `v6_review` / `v6_editor`）的 `action` 接入，并同步补齐 `src/tools/describe.ts` 的 Schema 文档。
+4. **保持聚合工具与职责边界**：新增能力优先作为现有 6 个聚合工具（`v6_status` / `v6_describe` / `v6_query` / `v6_command` / `v6_review` / `v6_editor`）的 `action` 接入并补齐 `src/tools/describe.ts` Schema；同时遵守 [docs/ideas-and-deferred.md](docs/ideas-and-deferred.md) 的设计边界，不在 Bridge 内硬编码应由 Agent 自主决策的创意或主观规则。
 
 ## 3. 提交与 PR 规范
 

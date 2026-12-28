@@ -1,5 +1,7 @@
 # vocaloid6-agent-bridge 阶段性进展总结与后续完善路线（v1.0.0）
 
+> **归档说明**：本文为 `v1.0.0` 历史里程碑记录。自 `v1.2` 起项目已精简移除作曲、和声、词曲规则、冷门 XML 与实验性 TS 对齐模块，现行能力边界请以 [README_CN.md](../README_CN.md) 与 [ideas-and-deferred.md](ideas-and-deferred.md) 为准。
+
 > **更新日期**：2026-12-27  
 > **当前版本**：`v1.0.0`（Phase 0–4 全部交付并验收）  
 > **实测宿主基线**：VOCALOID6 Editor `6.12.0.1`（`.vpr` 协议版本 `6.5.1`）  

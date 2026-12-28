@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `track_notes` supports `noteFields` (including dotted `aiExp.<key>` paths while always preserving `noteIndex`).
   - `tune_ai_expression` supports `where` filtering (`minDuration`/`maxDuration`, `minPitch`/`maxPitch`, `lyricIn`/`lyricNotIn`/`lyricPattern`, `langID`, `isProtected`, `isAiVibratoEnabled`, and `aiExp` range predicates) with zero impact on unmatched notes; both `tune_ai_expression` and `batch` support `dryRun: true` in-memory preview without writing disk, creating snapshots, or consuming `contextId`.
 - **Centralized metadata locks & stale-lock recovery**: Project write locks now live in `stateDir/locks/proj_<hash>.lock` (keeping user project folders clean), store `pid`/`startedAt`/`host`/`projectPath`/`action` metadata, never steal live locks by age, and safely auto-reclaim confirmed-dead local PIDs via atomic rename-then-unlink. `doctor` now inspects locks and supports `--clean-locks`.
-- On-demand Skill reference (`references/workflows.md`), global CLI-first `SKILL.md`, CLI discovery via `describe --list` and `describe <action> --brief`, and expanded `--summary` views (`slice`, `diff`, `preflight`, `wav_basic`, `score_audio_align`).
+- On-demand Skill reference (`references/workflows.md`), global CLI-first `SKILL.md`, CLI discovery via `describe --list` and `describe <action> --brief`, and expanded `--summary` views (`slice`, `diff`, `preflight`, `wav_basic`).
 - **Agent CLI (`src/cli.ts`, `src/tools/dispatch.ts`)**: New `status` / `describe` / `query` / `command` / `review` / `editor` subcommands alongside human shortcuts (`doctor` / `preflight` / `inspect` / `open`), sharing the same guarded dispatcher as MCP. Supports `--args-file`, `--args @file`, `--args -` (stdin), inline JSON, `--set key=value`, `--project`, `--context`, `--write`, `--must-change`, `--fields`, and safe `--out <file>` creation outside bridge state (deferred directory creation, Windows case-insensitive boundary checks, and post-commit warning fallback).
 - **Cross-process write contexts (`src/guard/context.ts`)**: `ContextGuard` persists `writeIntent` tokens to `stateDir/contexts.json` (atomic tmp+rename with Windows transient-error retry and `.tmp` cleanup, 12h TTL via `V6MCP_CONTEXT_TTL_MINUTES`). Enabled automatically for the CLI, opt-in for MCP via `V6MCP_PERSIST_CONTEXTS=1`.
 - **Lite MCP profile (`src/server.ts`)**: `--lite` or `V6MCP_TOOL_PROFILE=lite` registers a single `v6` tool (`tool` enum + `action` + `args`), shrinking the always-on `tools/list` payload by ~74% for MCP-only chat clients.
@@ -23,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Streaming SHA-256 & reduced large-VPR I/O**: `computeFileSha256` now streams via `fs.createReadStream`, and guarded mutations verify token metadata before reading the archive once and reusing `archive.sha256` for initial optimistic lock checks (while keeping streaming re-verification in `beforeReplace`).
 - MCP and CLI responses are now compact JSON by default (~30% fewer characters); set `V6MCP_PRETTY_JSON=1` or pass `--pretty` for indented output.
 - CLI flags `--full` / `--lite` are now only consumed when starting the MCP stdio server and are no longer silently stripped from CLI subcommands.
+- **Streamlined `set_lyrics` & `tune_ai_expression` (`src/tools/command.ts`, `src/tuning/ai-params.ts`)**: `set_lyrics` now directly accepts Agent-prepared per-note `lyrics` arrays (`string | { lyric, phoneme?, isProtected?, langID? }`) while keeping the non-empty `phoneme` gate, non-JA `"-"` lock, and AI `langIDs` sync; `tune_ai_expression` keeps only `preset: "neutral"` for mechanical reset and leaves tuning values to explicit `aiExpSet` / `aiExpDelta` + `where` filters.
+
+### Removed
+- **Rule-heavy / creative modules moved out of runtime code** (rationale and deferred design ideas documented in [docs/ideas-and-deferred.md](docs/ideas-and-deferred.md)):
+  - Removed built-in melody drafting & external HTTP composer provider (`src/compose/`, `compose_draft`, `V6MCP_EXTERNAL_COMPOSER_*`).
+  - Removed fixed-interval harmony generator (`src/harmony/`, `generate_harmony`).
+  - Removed server-side lyric syllabification / kanji / pinyin rule engine (`src/lyrics/`, `prepare_lyrics`) and dropped the `pinyin-pro` runtime dependency.
+  - Removed subjective AI expression presets (`natural_ballad`, `bright_pop`, `breathy_intimate`, `dramatic_chorus`).
+  - Removed low-frequency XML score parsers (`src/score/musicxml.ts`, `src/score/vsqx.ts`), focusing score interop on `.svp` and `.mid`.
+  - Removed experimental pure-TS `score_audio_align` (`src/review/score-audio-align.ts`), keeping `preflight`, `wav_basic` (BS.1770), and `watch_folder`.
 
 ## [1.1.0] - 2026-12-28
 

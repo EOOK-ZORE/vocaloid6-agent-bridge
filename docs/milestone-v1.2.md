@@ -5,7 +5,7 @@
 ## 已完成
 
 ### 接入层与 CLI / Skill
-- **Agent CLI 与双轨分工**：保留面向人类的快捷子命令（`doctor` / `preflight` / `inspect` / `open`）与面向 Agent 的统一六动词 JSON 接口（`status` / `describe` / `query` / `command` / `review` / `editor`）。通过 `describe --list`、`describe <action> --brief` 和 `--summary`（支持 `slice`、`diff`、`preflight`、`wav_basic`、`score_audio_align` 摘要展开）控制返回量。
+- **Agent CLI 与双轨分工**：保留面向人类的快捷子命令（`doctor` / `preflight` / `inspect` / `open`）与面向 Agent 的统一六动词 JSON 接口（`status` / `describe` / `query` / `command` / `review` / `editor`）。通过 `describe --list`、`describe <action> --brief` 和 `--summary`（支持 `slice`、`diff`、`preflight`、`wav_basic` 摘要展开）控制返回量。
 - **全局 Skill 与用户级默认状态目录**：[SKILL.md](../skills/vocaloid6-agent-bridge/SKILL.md) 改为默认调用全局命令 `vocaloid6-agent-bridge`（配合 `npm link`），不再假设必须位于源码仓库根目录；详细调教说明拆至[按需参考页](../skills/vocaloid6-agent-bridge/references/workflows.md)。默认 `stateDir` 改为稳定用户级目录（Windows 为 `%LOCALAPPDATA%\vocaloid6-agent-bridge`，其他平台为 `~/.v6-bridge`，仍支持 `V6MCP_STATE_DIR` 覆盖），跨工程目录执行 CLI 时凭证、声库缓存与快照自动互通，不污染音乐工程文件夹。
 - **`--out` 安全写入**：仅允许新建状态目录外（含 Windows 大小写与 junction/symlink 归一化校验）的新 `.json` 文件，且延迟至操作成功后才建父目录，命令失败不留空目录。操作已成功但结果文件写出失败时保留成功结果并附警告，防止客户端重复写入。
 
@@ -18,6 +18,10 @@
 - **服务端写前后字段级差异核对**：`computeSequenceDiff` 升级返回全工程 `fieldChanges`（如 `aiExp.amplitudeStart: 625`）、仅含变动 Part 的 `byPart` 明细与 `trackLevelChanges`；支持可选 `expectedChangedFields` 检出 `nonTargetFieldChanges`，无需写后再全量回读核对。
 - **音符内部字段筛选（`noteFields`）**：`track_notes` 支持 `noteFields`（含点分 `aiExp.<key>` 如 `aiExp.vibratoFollowingDepth`），始终保留稳定定位字段 `noteIndex`，与全量投影一致。
 - **按条件批量调教与 `dryRun` 预览**：`tune_ai_expression` 支持 `where` 条件过滤（`minDuration` / `maxDuration` / `minPitch` / `maxPitch` / `lyricIn` / `lyricNotIn` / `lyricPattern` / `langID` / `isProtected` / `isAiVibratoEnabled` / `aiExp` 区间阈值），未命中音符严格零改动；`tune_ai_expression` 与 `batch` 均支持 `dryRun: true` 内存预览（零打包、零快照、零写盘、保留 `contextId` 供确认后直接复用）。
+
+### 核心边界瘦身与去堆料
+- 移除替 Agent 写死创意/语言规则或低 ROI 的外围模块：`compose_draft`（含外部作曲 Provider）、`generate_harmony`、`prepare_lyrics`（及 `pinyin-pro` 依赖）、主观 AI 曲风预设、MusicXML/VSQX 解析器与实验性纯 TS `score_audio_align`；`set_lyrics` 简化为直接接收 Agent 切分好的逐音符 `lyrics` 数组。
+- 源码净精简 10 个模块、约 4,000 行，运行时依赖缩减为 3 个（`@modelcontextprotocol/sdk`、`jszip`、`zod`）；所有移出方向与改进构想统一沉淀至 [ideas-and-deferred.md](ideas-and-deferred.md)。
 
 ## 真实工程对照（基线测量）
 

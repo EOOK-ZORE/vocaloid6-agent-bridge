@@ -1,32 +1,36 @@
 # 提示词示例集（Prompt Cookbook）
 
-以下示例可直接发送给已挂载 `vocaloid6-agent-bridge` 的 MCP Host（Claude Code / Codex / Antigravity / Cursor）。
+以下示例可直接发送给已配置 `vocaloid6-agent-bridge`（Agent CLI 或 MCP）的 AI Agent（Claude Code / Codex / Antigravity / Cursor）。
 
 ## 1. 环境体检与声库查看
-> 帮我检查一下本机 VOCALOID6 环境和可用 AI 声库。
+> 帮我检查一下本机 VOCALOID6 环境、可用 AI 声库、Style 字典和热文件夹状态。
 
-（Agent 将自动调用 `v6_status`，列出 V6 版本、运行状态、注册表声库及热文件夹状态。）
+（Agent 将调用 `status` / `doctor`，列出 V6 版本、运行窗口、声库舒适音域与热文件夹状态。）
 
-## 2. 日文抒情歌快速起稿
-> 用 `NurseRobot` 声库帮我起一首 Am 调、110 BPM 的温柔抒情草稿，输出到 `D:\music\sakura_draft.vpr`。歌词是「桜さく夜空へしゃららー」（桜读さくら，夜空读よぞら），生成后做一次静态预检并帮我打开 VOCALOID6。
+## 2. 从零新建工程并由 Agent 自由谱曲入轨
+> 用 `NurseRobot` 声库在 `D:\music\sakura_draft.vpr` 新建一个 Am 调、110 BPM 的工程，给我写一段 4 小节的温柔日文主歌旋律，歌词是「桜さく夜空へしゃららー」（请自行转假名和切拍），写完做一次静态预检并帮我打开 VOCALOID6。
 
-## 3. 英文多音节歌词精修
-> 我已经在 VOCALOID6 按 `Ctrl+S` 保存了 `D:\music\demo.vpr`。请帮我把第 1 轨副歌（第 5–8 小节）改成英文歌词 `"hello beautiful world forever"`，注意按音节拆分避免 G2PA 退化，多出的尾音用花腔延音连接。
+（Agent 会先 `create_project`，再自主编排旋律和假名通过 `add_notes` 写入，最后跑 `preflight` 与 `open_or_reload`。）
 
-## 4. 中文与日/英/中三语混唱
-> 帮我新建一个三语混唱测试工程 `D:\music\trilingual.vpr`，使用 `asa` 声库，歌词为：`[ja]桜さく [en]forever sky [zh]绿月音乐重逢-`（其中「桜」读「さくら」，「重逢」读「chong feng」），并确保 Part 声明了全部三种语言。
+## 3. 英文多音节歌词与三语混唱精修
+> 我已经在 VOCALOID6 按 `Ctrl+S` 保存了 `D:\music\demo.vpr`。请把第 1 轨第 5–8 小节改成英文歌词 `"hello beautiful world forever"`，按音节拆分填入音符，多余尾音用延音 `"-"` 接住；另外确认三语混唱时 Part 声明了所需语言。
 
-## 5. 半成品 AI 表现力润色 + 局部 S5Air 渐强 + 加和声轨
-> 我刚保存了 `D:\music\work.vpr`。请帮我做三件事：
-> 1. 对第 1 轨第 9–16 小节应用 `dramatic_chorus` AI 表现力预设，只给长音加尾颤；
+（Agent 自主完成音节拆分与注音，调用 `set_lyrics` 传入逐音符 `lyrics` 数组，Bridge 自动守住非空 `phoneme` 与英文 `"-"` 锁定红线。）
+
+## 4. 条件筛选批量 AI 表现力精调 + 局部 S5Air 渐强
+> 我刚保存了 `D:\music\work.vpr`。请用一次原子 `batch` 做三件事（先 `dryRun` 预览一下命中数和 diff）：
+> 1. 对第 1 轨第 9–16 小节里时长 `>= 720 tick` 的长音调高 `vibratoFollowingDepth` 到 `0.68`，并把全段 `amplitudeStart` 设为 `0.58`；
 > 2. 在第 9–12 小节给 `s5Air` 画一条从 10 到 38 的 `ease_in_out` 渐强曲线（不要动其他小节）；
-> 3. 基于第 1 轨生成一条 D 大调高三度的 AI 和声轨，用 `asa` 声库演唱。
+> 3. 基于第 1 轨副歌新增一条高三度 AI 和声轨，用 `asa` 声库演唱。
 
-## 6. 手动导出干声后的两阶段深度质检
-> 我已经从 VOCALOID6 把主唱纯干声 WAV 导出到热文件夹了。请先做一次轻量响度/削波/声道平衡质检，再对第 1 轨跑一次「乐谱—音频」深度对齐分析，只列出跑调超过 25 cent、抢拍/拖拍超过 60 ms 或漏唱的音符，告诉我具体在第几小节怎么改。
+## 5. 手动导出干声后的 BS.1770 客观质检
+> 我已经从 VOCALOID6 把主唱纯干声 WAV 导出到热文件夹了。请做一次 `wav_basic` 质检，检查综合响度（LUFS / LRA）、静音占比、峰值削波和声道平衡。
 
-## 7. 曲谱导入与跨 SynthV 流转
-> 先帮我体检一下 `D:\scores\melody.musicxml` 里有几条轨、有没有和弦重叠，确认后再把主旋律安全单声部导入到 `D:\music\work.vpr` 作为新 AI 轨（不要改我原来的 BPM）。另外把第 1 轨导出成带歌词的 `.mid` 方便我导入 Synthesizer V。
+## 6. 参考原声/伴奏精修节拍与音素排布（CLI + 本地脚本协同）
+> 当前打开的工程人声有点抢拍/慢拍，请参考同目录下的原声干声和伴奏 WAV，定位偏差小节后用 `batch(edit_notes)` 安全校准音符起止并同步和声轨。
+
+## 7. `.svp` / `.mid` 跨引擎流转
+> 先帮我体检一下 `D:\scores\song.svp` 里有几条轨、哪些分段和关联音频轨，确认后把主唱安全单声部导入到 `D:\music\work.vpr` 作为新 AI 轨（不要改我原来的 BPM）。另外把第 1 轨导出成带歌词的 `.mid` 方便我导入 Synthesizer V。
 
 ## 8. 不满意一键回滚
 > 刚才那轮修改听起来不如上一版自然，帮我查一下本地快照并回滚到改之前的版本。
