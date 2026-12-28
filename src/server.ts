@@ -74,7 +74,7 @@ export function createVocaloid6McpServer(
         .min(1)
         .max(100)
         .optional()
-        .describe('可选：具体动作名，如 "edit_notes"、"compose_draft"、"track_notes"'),
+        .describe('可选：具体动作名，如 "edit_notes"、"tune_ai_expression"、"track_notes"'),
     },
     async (args) => {
       const res = await runToolSafely(async () => handleDescribe(args.action));
@@ -92,7 +92,7 @@ export function createVocaloid6McpServer(
         .min(1)
         .max(100)
         .describe(
-          "查询动作名：project_overview / track_notes / query_curve / list_snapshots / prepare_lyrics / inspect_score",
+          "查询动作名：project_overview / track_notes / query_curve / list_snapshots / inspect_score",
         ),
       args: z.record(z.string(), z.unknown()).optional().describe("动作参数对象"),
       contextMode: z
@@ -121,14 +121,14 @@ export function createVocaloid6McpServer(
   // 4. v6_command
   server.tool(
     "v6_command",
-    "受乐观锁、phoneme 写入门禁与分层本地快照保护的原子写入与生成入口（含 batch 单上下文原子事务、起稿、音符/歌词/声库/Style/aiExp/midiEffects/曲线/移调、轨道与 Part 结构管理、音频轨导入混音、.svp 等曲谱导入、和声、模板采集、声库音域配置与回滚）。",
+    "受乐观锁、phoneme 写入门禁与分层本地快照保护的原子写入入口（含 batch 单上下文原子事务、新建工程、音符/歌词/声库/Style/aiExp/midiEffects/曲线/移调、轨道与 Part 结构管理、音频轨导入混音、.svp/.mid 曲谱流转、模板采集、声库音域配置与回滚）。",
     {
       action: z
         .string()
         .min(1)
         .max(100)
         .describe(
-          "命令动作名：create_project / compose_draft / batch / add_notes / edit_notes / delete_notes / set_lyrics / set_voice / set_style / set_midi_effects / set_controllers / tune_ai_expression / transform_curve / transpose / import_score / export_score / generate_harmony / add_audio_track / remove_audio_track / set_track_mix / add_track / delete_track / create_part / rename_part / split_part / delete_part / import_template_voicebanks / configure_voicebank / rollback",
+          "命令动作名：create_project / batch / add_notes / edit_notes / delete_notes / set_lyrics / set_voice / set_style / set_midi_effects / set_controllers / tune_ai_expression / transform_curve / transpose / import_score / export_score / add_audio_track / remove_audio_track / set_track_mix / add_track / delete_track / create_part / rename_part / split_part / delete_part / import_template_voicebanks / configure_voicebank / rollback",
         ),
       args: z.record(z.string(), z.unknown()).optional().describe("命令参数对象"),
       contextId: z
@@ -158,12 +158,12 @@ export function createVocaloid6McpServer(
   // 5. v6_review
   server.tool(
     "v6_review",
-    "只读静态工程预检、热文件夹干声 WAV 轻量质检（BS.1770 LUFS/LRA）与深度“乐谱—音频”F0 音高/时值偏差分析。",
+    "只读静态工程预检与热文件夹干声 WAV 轻量质检（BS.1770 LUFS/LRA、削波、静音与声道平衡）。",
     {
       operation: z
-        .enum(["preflight", "wav_basic", "watch_folder", "score_audio_align"])
+        .enum(["preflight", "wav_basic", "watch_folder"])
         .default("preflight")
-        .describe("体检模式：preflight / wav_basic / watch_folder / score_audio_align"),
+        .describe("体检模式：preflight / wav_basic / watch_folder"),
       args: z.record(z.string(), z.unknown()).optional().describe("附加参数，如 projectPath / wavPath / trackIndex"),
     },
     async (args) => {

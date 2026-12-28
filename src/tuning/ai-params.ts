@@ -4,16 +4,11 @@ import { parsePitchInput } from "../voicebanks/registry.js";
 import { AI_EXP_KEYS, createDefaultAiExp } from "../vpr/constants.js";
 
 /**
- * VOCALOID:AI 克制型表现力调教预设与参数值域校验。
- * 遵循策划书原则：AI 轨不灌高密度手工弯音，坚持低介入度微调 aiExp 与 S5 VoiceColor。
+ * VOCALOID:AI 表现力参数值域校验、条件过滤与批量调教原语。
+ * 不内置主观曲风预设（由 Agent 按音乐语境直接给出 aiExpSet / aiExpDelta 与 midiEffects）；仅保留 neutral 机械归零。
  */
 
-export type AiExpressionPresetName =
-  | "neutral"
-  | "natural_ballad"
-  | "bright_pop"
-  | "breathy_intimate"
-  | "dramatic_chorus";
+export type AiExpressionPresetName = "neutral";
 
 export interface AiExpressionPreset {
   name: AiExpressionPresetName;
@@ -43,62 +38,6 @@ export const AI_EXPRESSION_PRESETS: Record<AiExpressionPresetName, AiExpressionP
     aiExpSet: createDefaultAiExp(),
     isAiVibratoEnabled: true,
     voiceColor: { isBypassed: true, S5Expression: 50, S5Air: 0, S5Character: 0 },
-  },
-  natural_ballad: {
-    name: "natural_ballad",
-    description: "自然抒情：柔和起音、略增气声与长音尾颤",
-    aiExpSet: {
-      amplitudeWhole: 0.46,
-      amplitudeStart: 0.44,
-      pitchTransitionStart: 0.45,
-      pitchDriftEnd: 0.46,
-    },
-    longNoteVibratoFollowingDepth: 0.65,
-    longNoteMinDurationTicks: 720,
-    isAiVibratoEnabled: true,
-    voiceColor: { isBypassed: false, S5Expression: 58, S5Air: 18, S5Character: 0 },
-    breath: { isBypassed: false, Mode: 1, Type: 0, Exhalation: 4 },
-  },
-  bright_pop: {
-    name: "bright_pop",
-    description: "明亮流行：更清晰的咬字力度与利落音高过渡",
-    aiExpSet: {
-      amplitudeWhole: 0.6,
-      amplitudeStart: 0.58,
-      pitchTransitionStart: 0.58,
-      pitchTransitionEnd: 0.55,
-    },
-    longNoteVibratoFollowingDepth: 0.56,
-    longNoteMinDurationTicks: 960,
-    isAiVibratoEnabled: true,
-    voiceColor: { isBypassed: false, S5Expression: 65, S5Air: 5, S5Character: 8 },
-  },
-  breathy_intimate: {
-    name: "breathy_intimate",
-    description: "贴耳气声：轻柔动态、明显 S5Air 空气感与低颤音",
-    aiExpSet: {
-      amplitudeWhole: 0.38,
-      amplitudeEnd: 0.4,
-      vibratoLeadingDepth: 0.38,
-      vibratoFollowingDepth: 0.42,
-    },
-    isAiVibratoEnabled: true,
-    voiceColor: { isBypassed: false, S5Expression: 45, S5Air: 35, S5Character: -5 },
-    breath: { isBypassed: false, Mode: 1, Type: 0, Exhalation: 5 },
-  },
-  dramatic_chorus: {
-    name: "dramatic_chorus",
-    description: "副歌张力：增强动态、音高缩放表现力与长音颤音",
-    aiExpSet: {
-      amplitudeWhole: 0.72,
-      amplitudeStart: 0.62,
-      pitchScalingCenter: 0.58,
-      pitchTransitionStart: 0.6,
-    },
-    longNoteVibratoFollowingDepth: 0.72,
-    longNoteMinDurationTicks: 720,
-    isAiVibratoEnabled: true,
-    voiceColor: { isBypassed: false, S5Expression: 74, S5Air: 10, S5Character: 10 },
   },
 };
 

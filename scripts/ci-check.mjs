@@ -31,6 +31,7 @@ if (runHygiene) {
   const leakPattern = /(?:[A-Za-z]:\\Users\\|E:\\VoiceDB)/;
   const leaks = [];
   for (const file of srcFiles) {
+    if (!fs.existsSync(file)) continue;
     const content = fs.readFileSync(file, "utf8");
     if (leakPattern.test(content)) {
       leaks.push(file);
@@ -52,6 +53,7 @@ if (runHygiene) {
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "docs/milestone-v1.0.0.md",
+    "docs/ideas-and-deferred.md",
     "skills/vocaloid6-agent-bridge/SKILL.md",
   ]) {
     if (!fs.existsSync(reqFile)) {

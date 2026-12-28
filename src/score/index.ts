@@ -9,7 +9,6 @@ import {
   TICKS_PER_BEAT,
 } from "../vpr/constants.js";
 import { parseMidiFile } from "./midi.js";
-import { parseMusicXmlFile } from "./musicxml.js";
 import { mapSvpPhonemeToV6, parseSvpFile } from "./svp.js";
 import {
   buildScoreInspection,
@@ -19,25 +18,18 @@ import {
   type ParsedScoreNote,
   type ScoreInspectionReport,
 } from "./types.js";
-import { parseVsqxFile } from "./vsqx.js";
 
 export async function parseScoreFile(filePath: string): Promise<ParsedScore> {
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".mid" || ext === ".midi") {
     return parseMidiFile(filePath);
   }
-  if (ext === ".vsqx") {
-    return parseVsqxFile(filePath);
-  }
-  if (ext === ".musicxml" || ext === ".xml" || ext === ".mxl") {
-    return parseMusicXmlFile(filePath);
-  }
   if (ext === ".svp") {
     return parseSvpFile(filePath);
   }
   throw new BridgeError(
     "INVALID_ARGS",
-    `不支持的曲谱格式 (${ext || "无扩展名"})，支持 .mid/.midi、.musicxml/.xml/.mxl、.vsqx、.svp。`,
+    `不支持的曲谱格式 (${ext || "无扩展名"})，支持 .mid/.midi、.svp。`,
   );
 }
 

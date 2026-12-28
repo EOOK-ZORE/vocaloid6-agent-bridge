@@ -349,16 +349,14 @@ describe("P1-1: 大音频工程分层快照、ZIP 音频 STORE/DEFLATE_FAST 策�
             args: {
               trackIndex: 0,
               partIndex: "all",
-              preset: "bright_pop",
+              aiExpSet: { amplitudeWhole: 0.6, amplitudeStart: 0.58 },
             },
           },
           {
-            action: "generate_harmony",
+            action: "add_track",
             args: {
-              sourceTrackIndex: 0,
-              sourcePartIndex: "all",
-              key: "D",
-              interval: "third_above",
+              trackName: "Backing AI",
+              voice: "BLPN54Z9CDYTPLCB",
             },
           },
         ],
@@ -374,7 +372,7 @@ describe("P1-1: 大音频工程分层快照、ZIP 音频 STORE/DEFLATE_FAST 策�
       "set_style",
       "transpose",
       "tune_ai_expression",
-      "generate_harmony",
+      "add_track",
     ]);
 
     const afterBatch = await readVprArchive(vprPath);

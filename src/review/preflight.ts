@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { containsKanji, estimateEnglishSyllables } from "../lyrics/japanese.js";
 import { CONTROLLER_SPECS } from "../tuning/curves.js";
 import type { VoicebankEntry } from "../types/protocol.js";
 import type { VprSequence, VprVocalPart } from "../types/vpr.js";
@@ -60,6 +59,21 @@ export interface PreflightReport {
   summaryByCategory: Record<string, number>;
   voicebankRangesUsed: Record<string, PreflightVoicebankRangeInfo>;
   issues: PreflightIssue[];
+}
+
+const KANJI_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/;
+
+function containsKanji(text: string): boolean {
+  return KANJI_RE.test(text);
+}
+
+/** 粗略估算英文单词音节数，用于检出单音符多音节英文词退化为 'u:' 的风险。 */
+function estimateEnglishSyllables(word: string): number {
+  const cleaned = word.toLowerCase().replace(/[^a-z]/g, "");
+  if (cleaned.length <= 3) return cleaned.length > 0 ? 1 : 0;
+  const trimmed = cleaned.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, "").replace(/^y/, "");
+  const matches = trimmed.match(/[aeiouy]+/g);
+  return Math.max(1, matches ? matches.length : 1);
 }
 
 const JA_O_ROW_SINGLE_CHARS = new Set([

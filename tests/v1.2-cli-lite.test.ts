@@ -188,11 +188,11 @@ describe("v1.2: Agent CLI 读写闭环", () => {
     expect(desc!.stdout).toContain("\n  ");
     expect(parseStdout(desc!.stdout).ok).toBe(true);
 
-    const lyrics = await cli(["query", "prepare_lyrics", "--args", "-"], {
-      readStdin: async () => JSON.stringify({ text: "さくら" }),
+    const overviewStdin = await cli(["query", "project_overview", "--args", "-"], {
+      readStdin: async () => JSON.stringify({ projectPath: path.join(dir, "work.vpr") }),
     });
-    expect(lyrics?.exitCode).toBe(0);
-    expect((parseStdout(lyrics!.stdout).data as Record<string, unknown>).unitCount).toBe(3);
+    expect(overviewStdin?.exitCode).toBe(0);
+    expect((parseStdout(overviewStdin!.stdout).data as Record<string, unknown>).action).toBe("project_overview");
 
     const noCtx = await cli([
       "command",
@@ -207,7 +207,7 @@ describe("v1.2: Agent CLI 读写闭环", () => {
     expect(noCtx?.exitCode).toBe(1);
     expect((parseStdout(noCtx!.stdout).error as Record<string, unknown>).code).toBe("CONTEXT_REQUIRED");
 
-    const badJson = await cli(["query", "prepare_lyrics", "--args", "{text:x}"]);
+    const badJson = await cli(["query", "project_overview", "--args", "{projectPath:x}"]);
     expect(badJson?.exitCode).toBe(1);
     expect((parseStdout(badJson!.stdout).error as Record<string, unknown>).code).toBe("INVALID_ARGS");
 

@@ -59,10 +59,6 @@ export interface McpRegistrationReport {
 const SCORE_EXTENSIONS = new Set([
   ".mid",
   ".midi",
-  ".musicxml",
-  ".xml",
-  ".mxl",
-  ".vsqx",
   ".svp",
 ]);
 
@@ -478,7 +474,7 @@ function formatHelpText(): string {
     "  vocaloid6-agent-bridge doctor [--json] [--clean-locks] [--config <path>]",
     "  vocaloid6-agent-bridge --doctor [--json]        Environment, lock & MCP host registration check",
     "  vocaloid6-agent-bridge preflight <file.vpr> [--min-pitch F3] [--max-pitch A5] [--no-ja-hints] [--strict] [--json]",
-    "  vocaloid6-agent-bridge inspect <file.vpr|score> Inspect .vpr overview or MIDI/MusicXML/VSQX/.svp score [--json]",
+    "  vocaloid6-agent-bridge inspect <file.vpr|score> Inspect .vpr overview or MIDI/.svp score [--json]",
     "  vocaloid6-agent-bridge open <file.vpr> [--json] Open in VOCALOID6 or print window-aware Revert/Open guidance",
     "",
     "Agent CLI (six-verb JSON interface; same guards as MCP; write contexts persist across processes):",
@@ -486,7 +482,7 @@ function formatHelpText(): string {
     "  vocaloid6-agent-bridge describe [--list | action [--brief]]",
     "  vocaloid6-agent-bridge query <action>   [--project p.vpr] [--write] [--fields a,b] [args]",
     "  vocaloid6-agent-bridge command <action> [--project p.vpr] --context <id> [--must-change] [args]",
-    "  vocaloid6-agent-bridge review [preflight|wav_basic|watch_folder|score_audio_align] [args]",
+    "  vocaloid6-agent-bridge review [preflight|wav_basic|watch_folder] [args]",
     "  vocaloid6-agent-bridge editor [bind_project|open_or_reload|revert_guide] [--project p.vpr]",
     "",
     "  args : --args-file ops.json | --args @ops.json | --args - (stdin) | --args '<json>' | --set key=value (repeatable)",
@@ -590,7 +586,6 @@ async function runDoctorCommand(
       }>;
     };
     stylePresets?: { total: number; cachedCount: number };
-    composerProvider: { defaultEngine: string; externalConfigured: boolean; externalUrl: string | null };
     watchFolder: { dir: string; wavCount: number };
   };
 
@@ -630,7 +625,6 @@ async function runDoctorCommand(
       }),
     `Style Presets : ${data.stylePresets?.cachedCount ?? 0} cached / ${data.stylePresets?.total ?? 0} total`,
     `Audio ZIP     : ${data.bridge.audioZipCompression ?? "STORE"}`,
-    `Composer      : ${data.composerProvider.defaultEngine}${data.composerProvider.externalUrl ? ` -> ${data.composerProvider.externalUrl}` : ""}`,
     `Watch Folder  : ${data.watchFolder.dir} (${data.watchFolder.wavCount} WAVs)`,
     `State Dir     : ${data.bridge.stateDir}`,
     `Locks         : ${activeLockCount} active, ${staleLockCount} stale${flags.cleanLocks ? ` (cleaned ${lockCheck.removed.length})` : ""}`,
@@ -805,7 +799,7 @@ async function runInspectCommand(
       ok: false,
       error: {
         code: "INVALID_ARGS",
-        message: "inspect 子命令需要提供 .vpr 或曲谱路径 (.mid/.musicxml/.vsqx/.svp)，例如: vocaloid6-agent-bridge inspect song.vpr",
+        message: "inspect 子命令需要提供 .vpr 或曲谱路径 (.mid/.svp)，例如: vocaloid6-agent-bridge inspect song.vpr",
       },
     };
     return {
@@ -964,7 +958,7 @@ async function runInspectCommand(
 
   const err = new BridgeError(
     "INVALID_ARGS",
-    `inspect 不支持的文件类型 "${ext || "(无扩展名)"}"，支持 .vpr / .mid / .musicxml / .xml / .mxl / .vsqx / .svp。`,
+    `inspect 不支持的文件类型 "${ext || "(无扩展名)"}"，支持 .vpr / .mid / .svp。`,
   );
   const failure = { ok: false, error: { code: err.code, message: err.message } };
   return {
@@ -1284,12 +1278,6 @@ export function summarizeResultForContext(
         } else {
           shape[key] = `object(${Object.keys(r).length} keys)`;
         }
-      } else if (key === "alignment" && value && typeof value === "object") {
-        const a = value as Record<string, unknown>;
-        shape[key] = {
-          summary: a.summary,
-          noteResultCount: Array.isArray(a.notes) ? a.notes.length : undefined,
-        };
       } else if (Array.isArray(value)) {
         shape[key] = `array(${value.length})`;
       } else if (value && typeof value === "object") {

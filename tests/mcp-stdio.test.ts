@@ -115,17 +115,36 @@ describe("MCP stdio 真实子进程端到端集成测试", () => {
       const desc = await callTool("v6_describe", { action: "edit_notes" });
       expect(desc.ok).toBe(true);
 
-      // 3. v6_command(compose_draft)
-      const draft = await callTool("v6_command", {
-        action: "compose_draft",
+      // 3. v6_command(create_project) + add_notes
+      const created = await callTool("v6_command", {
+        action: "create_project",
         args: {
           projectPath,
-          lyrics: "さくらさいた",
+          bpm: 120,
           voice: "BLPN54Z9CDYTPLCB",
-          emotion: "gentle",
         },
       });
-      expect(draft.ok).toBe(true);
+      expect(created.ok).toBe(true);
+
+      const q0 = await callTool("v6_query", {
+        action: "project_overview",
+        contextMode: "writeIntent",
+        args: { projectPath },
+      });
+      expect(q0.ok).toBe(true);
+      const addRes = await callTool("v6_command", {
+        action: "add_notes",
+        contextId: String((q0.data as Record<string, unknown>).contextId),
+        args: {
+          projectPath,
+          trackIndex: 0,
+          notes: [
+            { pos: 0, duration: 480, number: 64, lyric: "さ", phoneme: "a", isProtected: false },
+            { pos: 480, duration: 480, number: 66, lyric: "く", phoneme: "a", isProtected: false },
+          ],
+        },
+      });
+      expect(addRes.ok).toBe(true);
 
       // 4. v6_query(track_notes, writeIntent)
       const query = await callTool("v6_query", {

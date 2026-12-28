@@ -32,7 +32,6 @@ export const REVIEW_OPERATIONS = [
   "preflight",
   "wav_basic",
   "watch_folder",
-  "score_audio_align",
 ] as const;
 
 export const EDITOR_OPERATIONS = ["bind_project", "open_or_reload", "revert_guide"] as const;

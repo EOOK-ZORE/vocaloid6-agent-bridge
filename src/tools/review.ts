@@ -2,14 +2,13 @@ import {
   analyzeWavBasic,
   runStaticPreflight,
 } from "../review/preflight.js";
-import { analyzeScoreAudioAlignment } from "../review/score-audio-align.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import { BridgeError, type ToolResult } from "../types/protocol.js";
 import { discoverVoicebanks, parsePitchInput } from "../voicebanks/registry.js";
 import { computeFileSha256, readVprArchive } from "../vpr/archive.js";
 
 export interface ReviewParams {
-  operation: "preflight" | "wav_basic" | "watch_folder" | "score_audio_align";
+  operation: "preflight" | "wav_basic" | "watch_folder";
   args?: Record<string, unknown>;
 }
 
@@ -126,64 +125,6 @@ export async function handleReview(
       projectPath: archive.filePath,
       fileSha256: archive.sha256,
       report,
-    });
-  }
-
-  if (params.operation === "score_audio_align") {
-    const projectPath = runtime.resolveProjectPath(
-      typeof args.projectPath === "string" ? args.projectPath : undefined,
-    );
-    const archive = await readVprArchive(projectPath);
-
-    let wavPath = typeof args.wavPath === "string" ? args.wavPath.trim() : "";
-    let vprBinding;
-    if (!wavPath) {
-      const scanned = await runtime.watchStore.scanAndBind({
-        projectPath: archive.filePath,
-        projectSha256: archive.sha256,
-      });
-      const latest = scanned.files[0];
-      if (!latest) {
-        throw new BridgeError(
-          "TARGET_NOT_FOUND",
-          `热文件夹 (${runtime.config.watchDir}) 中尚无 WAV 文件，且未指定 wavPath。`,
-          {
-            recoveryHint: "请先从 VOCALOID6 导出纯干声 WAV 到热文件夹，或显式传入 wavPath。",
-          },
-        );
-      }
-      wavPath = latest.wavPath;
-      vprBinding = latest;
-    } else {
-      vprBinding = await runtime.watchStore.getOrLinkWav(wavPath, {
-        projectPath: archive.filePath,
-        projectSha256: archive.sha256,
-      });
-    }
-
-    const alignOpts: Parameters<typeof analyzeScoreAudioAlignment>[2] = {};
-    if (typeof args.trackIndex === "number") alignOpts.trackIndex = args.trackIndex;
-    if (typeof args.partIndex === "number" || args.partIndex === "all") {
-      alignOpts.partIndex = args.partIndex;
-    }
-    if (typeof args.audioOffsetSec === "number") alignOpts.audioOffsetSec = args.audioOffsetSec;
-    if (typeof args.pitchToleranceCents === "number") {
-      alignOpts.pitchToleranceCents = args.pitchToleranceCents;
-    }
-    if (typeof args.timingToleranceMs === "number") {
-      alignOpts.timingToleranceMs = args.timingToleranceMs;
-    }
-    if (typeof args.searchWindowMs === "number") alignOpts.searchWindowMs = args.searchWindowMs;
-    if (typeof args.onlyIssues === "boolean") alignOpts.onlyIssues = args.onlyIssues;
-
-    const alignment = await analyzeScoreAudioAlignment(archive.sequence, wavPath, alignOpts);
-    return okResult({
-      operation: "score_audio_align",
-      qcStage: "deep_score_audio_alignment",
-      projectPath: archive.filePath,
-      fileSha256: archive.sha256,
-      vprBinding,
-      alignment,
     });
   }
 

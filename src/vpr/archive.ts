@@ -110,7 +110,7 @@ export async function readVprArchive(filePath: string): Promise<LoadedVprArchive
     if (code === "ENOENT") {
       throw new BridgeError("PROJECT_NOT_FOUND", `VPR 文件不存在: ${absPath}`, {
         details: { projectPath: absPath },
-        recoveryHint: "请检查工程路径是否正确，或先使用 v6_command(create_project / compose_draft) 创建新工程。",
+        recoveryHint: "请检查工程路径是否正确，或先使用 v6_command(create_project) 创建新工程。",
       });
     }
     throw new BridgeError("PROJECT_PARSE_ERROR", `读取 VPR 文件失败: ${(err as Error).message}`, {

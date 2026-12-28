@@ -1,6 +1,6 @@
 import { midiToNoteName, TICKS_PER_BEAT } from "../vpr/constants.js";
 
-export type ScoreFormat = "midi" | "musicxml" | "vsqx" | "svp";
+export type ScoreFormat = "midi" | "svp";
 export type MonophonicStrategy = "highest" | "lowest" | "first";
 
 export interface ParsedScoreNote {

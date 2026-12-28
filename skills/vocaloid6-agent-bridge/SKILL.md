@@ -1,6 +1,6 @@
 ---
 name: vocaloid6-agent-bridge
-description: 通过 vocaloid6-agent-bridge（Agent CLI 或 MCP）安全地起稿、微创精修、多语种对齐、和声编排并客观质检 VOCALOID6 (.vpr / VOCALOID:AI) 工程。
+description: 通过 vocaloid6-agent-bridge（Agent CLI 或 MCP）安全地读写、微创精修、调教与客观预检 VOCALOID6 (.vpr / VOCALOID:AI) 工程。
 ---
 
 # VOCALOID6 Agent Bridge
@@ -12,7 +12,7 @@ vocaloid6-agent-bridge describe --list
 vocaloid6-agent-bridge describe tune_ai_expression --brief
 ```
 
-已知动作时跳过目录。需要类型和约束时用 `describe <动作>`。起稿、歌词、AI 调教、和声、回滚和 WAV 质检按需查阅 [工作流](references/workflows.md)。
+已知动作时跳过目录。需要类型和约束时用 `describe <动作>`。新建工程、歌词写入、AI 调教、回滚和 WAV 质检按需查阅 [工作流](references/workflows.md)。
 
 ## 修改已有工程
 

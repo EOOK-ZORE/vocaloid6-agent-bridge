@@ -31,19 +31,18 @@
 
 ## 3. 标准作业流程
 
-### A. 从零起稿（日 / 英 / 中 / 三语混唱）
+### A. 从零新建与入轨（日 / 英 / 中 / 三语混唱）
 1. `v6_status` 确认可用声库（若需使用内置 `.vtb2` 声库，先引导用户保存一份空白模板 `.vpr` 并运行 `v6_command(import_template_voicebanks)`）；
-2. `v6_query(action="prepare_lyrics")` 预检歌词（日文汉字用 `readings` 转假名，英文自动多音节拆分，中文自动转拼音并支持 `customPinyin` 多音字覆盖，三语混唱使用 `[ja]...[en]...[zh]...` 标签）；
-3. `v6_command(action="compose_draft")` 生成 `.vpr` 初稿；
-4. `v6_review(operation="preflight")` 静态体检通过后，调用 `v6_editor(operation="open_or_reload")` 唤起试听。
+2. 调用 `v6_command(action="create_project")` 创建空白 `.vpr`，再由 Agent 自主完成旋律、词曲切分（日文假名、英文单音节、中文拼音）与音高排布，通过 `add_notes` / `set_lyrics`（接受逐音符 `lyrics` 数组）或 `batch` 一次写入；
+3. `v6_review(operation="preflight")` 静态体检通过后，调用 `v6_editor(operation="open_or_reload")` 唤起试听。
 
-### B. 接手半成品精修（微创 + `batch` 复合事务 + 区间曲线 + 和声）
+### B. 接手半成品精修（微创 + `batch` 复合事务 + 区间曲线）
 1. `v6_query(action="project_overview", contextMode="writeIntent")` 或 `track_notes` 读取目标小节并获取 `contextId`；
-2. 单步精修可调用 `edit_notes` / `set_lyrics` / `tune_ai_expression` / `transform_curve`（`ramp` / `offset` / `smooth` / `clear` 严守区间边界）/ `generate_harmony`；**连续多项调整或大伴奏工程强烈推荐使用 `v6_command(action="batch", args={ operations: [...] })`**，单次 `contextId` 原子完成全部修改（含大音频工程自动启用轻量 `json_delta` 分层快照与 `STORE` 零重压缩）；
+2. 单步精修可调用 `edit_notes` / `set_lyrics` / `tune_ai_expression`（支持 `where` 条件筛选、`dryRun` 预览、`aiExpSet`/`aiExpDelta` 与 `preset="neutral"` 归零）/ `transform_curve`（`ramp` / `offset` / `smooth` / `clear` 严守区间边界）/ `add_track` + `add_notes`（自编和声轨）；**连续多项调整或大伴奏工程强烈推荐使用 `v6_command(action="batch", args={ operations: [...] })`**，单次 `contextId` 原子完成全部修改（含大音频工程自动启用轻量 `json_delta` 分层快照与 `STORE` 零重压缩）；
 3. 每次写入自动保留本地快照；若听感不满意，随时用 `v6_command(action="rollback")` 一键恢复；
 4. 需要扩充原厂 Style 字典或定制声库舒适音域时，运行 `v6_command(action="import_template_voicebanks")`（支持单 `.vpr` 或整个工程目录）和 `v6_command(action="configure_voicebank")`，随后通过 `v6_review(operation="preflight")` 检出分声库音域越界及日语助词（`は`/`へ`）/オ段长音尾母音（`しょう`/`ような` 的 `う`）软提示。
 
 ### C. 导出干声客观质检闭环
 1. 用户在 VOCALOID6 中手动导出**纯干声 WAV**（单轨无伴奏）至热文件夹 `.v6-bridge/watch`；
 2. `v6_review(operation="wav_basic")` 获取 BS.1770 综合响度（LUFS / LRA）、有效时长、静音占比、峰值削波与声道平衡，并自动关联 `.vpr` 版本哈希；
-3. `v6_review(operation="score_audio_align", args={ trackIndex: 0, onlyIssues: true })` 获取逐音符 / 逐乐句 **F0 音高偏差（cent + IQR 置信区间）** 与 **起止时值偏差（ms）**，精准定位跑调（`sharp`/`flat`）、抢拍/拖拍（`rushed`/`dragged`）与漏唱（`missing`）后针对性返修。
+3. 若需参考原声与伴奏做深度拍点/F0 对齐分析，具备终端权限的 Agent 可直接用本地脚本分析 WAV 后，再通过 `batch(edit_notes)` 安全写回 `.vpr`。

@@ -1,18 +1,6 @@
 import { acquireLock, getProjectLockPath } from "../guard/lock.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ScaleName, StructureName } from "../compose/generator.js";
-import { generateDraftWithProvider } from "../compose/provider.js";
-import {
-  buildHarmonyAiTrackFromParts,
-  type HarmonyIntervalType,
-} from "../harmony/generator.js";
-import {
-  alignLyricUnitsToCount,
-  prepareLyricsUnified,
-  type LyricLangMode,
-  type MelismaMode,
-} from "../lyrics/align.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import { extractScoreTrackToVprNotes } from "../score/index.js";
 import { exportSequenceToMidiFile } from "../score/midi-export.js";
@@ -168,7 +156,6 @@ const GUARDED_MUTATION_ACTIONS = new Set<string>([
   "tune_ai_expression",
   "transform_curve",
   "transpose",
-  "generate_harmony",
   "add_audio_track",
   "remove_audio_track",
   "set_track_mix",
@@ -184,7 +171,6 @@ const MAX_BATCH_OPERATIONS = 50;
 
 const PROJECT_WRITE_LOCK_ACTIONS = new Set<string>([
   "create_project",
-  "compose_draft",
   "import_score",
   "rollback",
   "batch",
@@ -527,136 +513,6 @@ async function executeCommand(
         overview: summarizeSequence(seq),
       },
       { warnings, nextStepHint: "新工程已生成，可使用 v6_editor(operation='open_or_reload') 在 VOCALOID6 中打开。" },
-    );
-  }
-
-  if (action === "compose_draft") {
-    const rawPath = typeof args.projectPath === "string" ? args.projectPath.trim() : "";
-    const lyrics = typeof args.lyrics === "string" ? args.lyrics : "";
-    if (!rawPath || !lyrics.trim()) {
-      throw new BridgeError("INVALID_ARGS", "compose_draft 需要非空的 projectPath 与 lyrics 参数。");
-    }
-    const absPath = path.resolve(rawPath);
-    const overwrite = Boolean(args.overwrite);
-    await assertNotExistsUnlessOverwrite(absPath, overwrite);
-
-    const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
-      includeUnindexedBuiltins: false,
-    });
-    const voice = resolveVoicebank(
-      voicebanks,
-      typeof args.voice === "string" ? args.voice : undefined,
-    );
-
-    const composeInput: Parameters<typeof generateDraftWithProvider>[0] = {
-      lyrics,
-    };
-    if (
-      args.lang === "ja" ||
-      args.lang === "en" ||
-      args.lang === "zh" ||
-      args.lang === "mixed" ||
-      args.lang === "auto"
-    ) {
-      composeInput.lang = args.lang as LyricLangMode;
-    }
-    if (args.readings && typeof args.readings === "object") {
-      composeInput.readings = args.readings as Record<string, string>;
-    }
-    if (args.customSyllables && typeof args.customSyllables === "object") {
-      composeInput.customSyllables = args.customSyllables as Record<string, string[]>;
-    }
-    if (args.customPinyin && typeof args.customPinyin === "object") {
-      composeInput.customPinyin = args.customPinyin as Record<string, string>;
-    }
-    if (typeof args.key === "string") composeInput.key = args.key;
-    if (
-      args.scale === "major" ||
-      args.scale === "minor" ||
-      args.scale === "pentatonic" ||
-      args.scale === "minor_penta"
-    ) {
-      composeInput.scale = args.scale as ScaleName;
-    }
-    if (typeof args.tempo === "number") composeInput.tempo = args.tempo;
-    if (args.structure === "simple" || args.structure === "pop" || args.structure === "ballad") {
-      composeInput.structure = args.structure as StructureName;
-    }
-    if (typeof args.emotion === "string") composeInput.emotion = args.emotion;
-    if (typeof args.seed === "number") composeInput.seed = args.seed;
-
-    const providerOpts: Parameters<typeof generateDraftWithProvider>[1] = {};
-    if (args.engine === "auto" || args.engine === "builtin" || args.engine === "external") {
-      providerOpts.engine = args.engine;
-    }
-    const extUrl =
-      typeof args.providerUrl === "string" && args.providerUrl.trim()
-        ? args.providerUrl.trim()
-        : runtime.config.externalComposerUrl;
-    if (extUrl) providerOpts.externalUrl = extUrl;
-    if (runtime.config.externalComposerToken) {
-      providerOpts.externalToken = runtime.config.externalComposerToken;
-    }
-    if (typeof args.fallbackToBuiltin === "boolean") {
-      providerOpts.fallbackToBuiltin = args.fallbackToBuiltin;
-    }
-
-    const { draft, providerUsed, fallbackApplied } = await generateDraftWithProvider(
-      composeInput,
-      providerOpts,
-    );
-    const title =
-      typeof args.title === "string" && args.title.trim()
-        ? args.title.trim()
-        : path.basename(absPath, path.extname(absPath));
-
-    // 确保 AI 轨 Part 级 langIDs 覆盖音符实际使用的全部语种
-    const langSet = new Set<number>(voice.langIDs);
-    for (const n of draft.notes) {
-      if (typeof n.langID === "number") langSet.add(n.langID);
-    }
-
-    const seq = createVprSequence({
-      title,
-      bpm: draft.bpm,
-      trackType: TRACK_TYPE.AI,
-      voiceCompID: voice.compID,
-      voiceName: voice.name,
-      langIDs: Array.from(langSet).sort((a, b) => a - b),
-      notes: draft.notes,
-    });
-
-    const written = await writeVprArchiveAtomic(absPath, seq, [], {
-      audioCompression: runtime.config.audioZipCompression,
-    });
-    const warnings = [...draft.warnings];
-    await recordRevision(runtime, written, warnings);
-
-    const opts: { warnings?: string[]; nextStepHint: string } = {
-      nextStepHint: "已生成结构化 AI 轨初稿 .vpr，可用 v6_editor(operation='open_or_reload') 打开试听，或调用 v6_review(operation='preflight') 体检。",
-    };
-    if (warnings.length) opts.warnings = warnings;
-
-    return okResult(
-      {
-        action,
-        projectPath: written.filePath,
-        fileSha256: written.sha256,
-        sizeBytes: written.sizeBytes,
-        voice,
-        composeMeta: {
-          providerUsed,
-          fallbackApplied,
-          bpm: draft.bpm,
-          key: draft.key,
-          scale: draft.scale,
-          structure: draft.structure,
-          emotion: draft.emotion,
-          noteCount: draft.notes.length,
-          unconvertedKanji: draft.unconvertedKanji,
-        },
-      },
-      opts,
     );
   }
 
@@ -1081,7 +937,6 @@ async function executeCommand(
     details: {
       supportedActions: [
         "create_project",
-        "compose_draft",
         "batch",
         ...Array.from(GUARDED_MUTATION_ACTIONS),
         "import_score",
@@ -1241,87 +1096,121 @@ async function applyInMemoryMutation(
   }
 
   if (action === "set_lyrics") {
-      if (typeof a.trackIndex !== "number" || typeof a.text !== "string" || !a.text.trim()) {
-        throw new BridgeError("INVALID_ARGS", "set_lyrics 需要 trackIndex 与非空 text 参数。");
+      if (typeof a.trackIndex !== "number" || !Array.isArray(a.lyrics) || a.lyrics.length === 0) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          "set_lyrics 需要 trackIndex 与非空 lyrics 数组（每项为字符串或 { lyric, phoneme?, isProtected?, langID? }）。",
+        );
       }
       const partIndex = typeof a.partIndex === "number" ? a.partIndex : 0;
       const startNoteIndex = typeof a.startNoteIndex === "number" ? Math.max(0, Math.floor(a.startNoteIndex)) : 0;
+      const defaultLangID =
+        typeof a.defaultLangID === "number" && Number.isInteger(a.defaultLangID)
+          ? a.defaultLangID
+          : undefined;
+      const extendTailWithDash = a.extendTailWithDash === true;
       const { track, part } = getTargetPart(seq, a.trackIndex, partIndex);
       const notes = part.notes ?? [];
-
-      const prepOpts: Parameters<typeof prepareLyricsUnified>[1] = {};
-      if (
-        a.lang === "ja" ||
-        a.lang === "en" ||
-        a.lang === "zh" ||
-        a.lang === "mixed" ||
-        a.lang === "auto"
-      ) {
-        prepOpts.lang = a.lang as LyricLangMode;
-      }
-      if (a.readings && typeof a.readings === "object") {
-        prepOpts.readings = a.readings as Record<string, string>;
-      }
-      if (a.customSyllables && typeof a.customSyllables === "object") {
-        prepOpts.customSyllables = a.customSyllables as Record<string, string[]>;
-      }
-      if (a.customPinyin && typeof a.customPinyin === "object") {
-        prepOpts.customPinyin = a.customPinyin as Record<string, string>;
-      }
-      if (a.explicitPhonemes && typeof a.explicitPhonemes === "object") {
-        prepOpts.explicitPhonemes = a.explicitPhonemes as Record<string, string>;
-      }
-      if (a.phonemeOverridesByIndex && typeof a.phonemeOverridesByIndex === "object") {
-        const byIdx: Record<number, string> = {};
-        for (const [k, v] of Object.entries(a.phonemeOverridesByIndex as Record<string, unknown>)) {
-          const idx = Number.parseInt(k, 10);
-          if (Number.isInteger(idx) && typeof v === "string") byIdx[idx] = v;
-        }
-        prepOpts.phonemeOverridesByIndex = byIdx;
-      }
-      if (a.sokuonPolicy === "skip" || a.sokuonPolicy === "keep" || a.sokuonPolicy === "sil_note") {
-        prepOpts.sokuonPolicy = a.sokuonPolicy;
-      }
-      if (typeof a.lockNPhoneme === "boolean") {
-        prepOpts.lockNPhoneme = a.lockNPhoneme;
-      }
-
-      const prep = prepareLyricsUnified(a.text, prepOpts);
-      const melismaMode: MelismaMode = a.melismaMode === "extend_tail" ? "extend_tail" : "none";
       const remainingNotes = Math.max(0, notes.length - startNoteIndex);
-      const aligned = alignLyricUnitsToCount(prep.units, remainingNotes, melismaMode);
 
-      for (let i = 0; i < aligned.length; i++) {
+      const entries: Array<{ lyric: string; phoneme: string; isProtected: boolean; langID?: number }> = [];
+      for (let i = 0; i < a.lyrics.length; i++) {
+        const raw = a.lyrics[i];
+        let lyric = "";
+        let explicitPhoneme: unknown;
+        let explicitProtected: unknown;
+        let itemLangID: number | undefined;
+
+        if (typeof raw === "string") {
+          lyric = raw.trim();
+        } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          const obj = raw as Record<string, unknown>;
+          lyric = typeof obj.lyric === "string" ? obj.lyric.trim() : "";
+          explicitPhoneme = obj.phoneme;
+          explicitProtected = obj.isProtected;
+          if (typeof obj.langID === "number" && Number.isInteger(obj.langID)) {
+            itemLangID = obj.langID;
+          }
+        }
+        if (!lyric) {
+          throw new BridgeError("INVALID_ARGS", `set_lyrics lyrics[${i}] 必须包含非空 lyric 字符串。`);
+        }
+
+        const effectiveLangID = itemLangID ?? defaultLangID;
+        let phoneme: string;
+        let isProtected: boolean;
+        if (explicitPhoneme !== undefined) {
+          phoneme = validateExplicitPhonemeField(explicitPhoneme, `lyrics[${i}]`);
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : true;
+        } else if (lyric === "-" || lyric === "ー") {
+          phoneme = "-";
+          const langForDash = effectiveLangID ?? notes[startNoteIndex + i]?.langID ?? LANG_ID.JAPANESE;
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : langForDash !== LANG_ID.JAPANESE;
+        } else if (
+          (lyric === "っ" || lyric === "ッ") &&
+          (effectiveLangID ?? notes[startNoteIndex + i]?.langID ?? LANG_ID.JAPANESE) === LANG_ID.JAPANESE
+        ) {
+          phoneme = "Sil";
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : false;
+        } else {
+          phoneme = SAFE_G2PA_PLACEHOLDER_PHONEME;
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : false;
+        }
+
+        const entry: { lyric: string; phoneme: string; isProtected: boolean; langID?: number } = {
+          lyric,
+          phoneme,
+          isProtected,
+        };
+        if (effectiveLangID !== undefined) entry.langID = effectiveLangID;
+        entries.push(entry);
+      }
+
+      if (extendTailWithDash && entries.length > 0 && entries.length < remainingNotes) {
+        const tailLang = entries[entries.length - 1]?.langID ?? defaultLangID ?? LANG_ID.JAPANESE;
+        while (entries.length < remainingNotes) {
+          entries.push({
+            lyric: "-",
+            phoneme: "-",
+            isProtected: tailLang !== LANG_ID.JAPANESE,
+            langID: tailLang,
+          });
+        }
+      }
+
+      const applyCount = Math.min(entries.length, remainingNotes);
+      for (let i = 0; i < applyCount; i++) {
         const note = notes[startNoteIndex + i]!;
-        const unit = aligned[i]!;
-        note.lyric = unit.lyric;
-        note.phoneme = unit.phoneme;
-        note.isProtected = unit.isProtected;
-        if (track.type === TRACK_TYPE.AI) {
-          note.langID = unit.langID;
+        const entry = entries[i]!;
+        note.lyric = entry.lyric;
+        note.phoneme = entry.phoneme;
+        note.isProtected = entry.isProtected;
+        if (track.type === TRACK_TYPE.AI && entry.langID !== undefined) {
+          note.langID = entry.langID;
         }
       }
 
       // 若为 AI 轨且填入新语种，自动补齐 Part 级 aiVoice.langIDs 以支持多语种混唱
       if (track.type === TRACK_TYPE.AI && part.aiVoice) {
         const langSet = new Set(part.aiVoice.langIDs.map((l) => l.langID));
-        for (const unit of aligned) {
-          langSet.add(unit.langID);
+        for (let i = 0; i < applyCount; i++) {
+          const lid = entries[i]?.langID;
+          if (lid !== undefined) langSet.add(lid);
         }
         part.aiVoice.langIDs = Array.from(langSet)
           .sort((x, y) => x - y)
           .map((langID) => ({ langID }));
       }
 
-      const warnings = [...prep.warnings];
-      if (prep.units.length > remainingNotes) {
+      const warnings: string[] = [];
+      if (entries.length > remainingNotes) {
         warnings.push(
-          `歌词共 ${prep.units.length} 拍，但从 note#${startNoteIndex} 起仅剩 ${remainingNotes} 个音符，已截断填入前 ${aligned.length} 拍。`,
+          `歌词共 ${entries.length} 拍，但从 note#${startNoteIndex} 起仅剩 ${remainingNotes} 个音符，已截断填入前 ${applyCount} 拍。`,
         );
       }
 
       return {
-        summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${aligned.length} 个音符歌词 (${prep.detectedLang})`,
+        summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${applyCount} 个音符歌词`,
         warnings,
       };
   }
@@ -1589,80 +1478,6 @@ async function applyInMemoryMutation(
       const res = transformPartCurve(part, a.controllerName.trim(), rangeStart, rangeEnd, op);
       return {
         summary: `track#${a.trackIndex}/part#${partIndex} 曲线 ${a.controllerName.trim()} (${a.mode}) [${rangeStart}, ${rangeEnd}]: ${res.beforeInRange}→${res.afterInRange} 点`,
-      };
-  }
-
-  if (action === "generate_harmony") {
-      if (
-        typeof a.sourceTrackIndex !== "number" ||
-        typeof a.key !== "string" ||
-        !a.key.trim() ||
-        typeof a.interval !== "string"
-      ) {
-        throw new BridgeError("INVALID_ARGS", "generate_harmony 需要 sourceTrackIndex、key 与 interval 参数。");
-      }
-      const srcTrack = seq.tracks[a.sourceTrackIndex];
-      if (!srcTrack) {
-        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.sourceTrackIndex}`);
-      }
-      assertWritableVocalTrack(srcTrack, a.sourceTrackIndex);
-
-      const hasBarRange = typeof a.barStart === "number" || typeof a.barEnd === "number";
-      const sourcePartIndices = resolveTargetPartIndices(
-        srcTrack,
-        a.sourceTrackIndex,
-        a.sourcePartIndex,
-        hasBarRange,
-      );
-      const sourceParts = sourcePartIndices.map((pi) => srcTrack.parts[pi] as VprVocalPart);
-      const primarySourcePart = sourceParts[0]!;
-
-      let voiceCompID = primarySourcePart.aiVoice?.compID ?? primarySourcePart.voice?.compID ?? "";
-      let voiceName =
-        seq.voices.find((v) => v.compID === voiceCompID)?.name || voiceCompID;
-      let langIDs =
-        primarySourcePart.aiVoice?.langIDs.map((l) => l.langID) ?? [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
-
-      if (typeof a.voice === "string" && a.voice.trim()) {
-        const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
-          includeUnindexedBuiltins: false,
-        });
-        const resolved = resolveVoicebank(voicebanks, a.voice);
-        voiceCompID = resolved.compID;
-        voiceName = resolved.name;
-        langIDs = resolved.langIDs;
-      }
-
-      if (!voiceCompID) {
-        throw new BridgeError("VOICEBANK_NOT_FOUND", "无法确定和声轨声库 compID，请通过 voice 参数指定。");
-      }
-      ensureVoiceDeclared(seq, voiceCompID, voiceName);
-
-      const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
-      const hOpts: Parameters<typeof buildHarmonyAiTrackFromParts>[0] = {
-        sourceParts,
-        key: a.key.trim(),
-        interval: a.interval as HarmonyIntervalType,
-        voiceCompID,
-        langIDs,
-      };
-      if (a.scale === "major" || a.scale === "minor") hOpts.scale = a.scale;
-      if (typeof a.trackName === "string" && a.trackName.trim()) hOpts.trackName = a.trackName.trim();
-      if (typeof a.barStart === "number") hOpts.rangeStartTick = barToTick(a.barStart, timeSigs);
-      if (typeof a.barEnd === "number") hOpts.rangeEndTick = barToTick(a.barEnd + 1, timeSigs);
-      if (typeof a.velocityScale === "number") hOpts.velocityScale = a.velocityScale;
-
-      const built = buildHarmonyAiTrackFromParts(hOpts);
-      seq.tracks.push(built.track);
-
-      return {
-        summary: `基于 track#${a.sourceTrackIndex} 生成和声 AI 轨「${built.track.name}」(${built.partCount} Part, ${built.noteCount} 音符, ${a.key} ${built.scaleUsed})`,
-        details: {
-          newTrackIndex: seq.tracks.length - 1,
-          partCount: built.partCount,
-          noteCount: built.noteCount,
-          scaleUsed: built.scaleUsed,
-        },
       };
   }
 

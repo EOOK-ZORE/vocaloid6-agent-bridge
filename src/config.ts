@@ -18,10 +18,6 @@ export interface BridgeConfig {
   editorExeOverride?: string;
   /** 可选：启动时默认绑定的工作工程 .vpr 路径 */
   defaultProjectPath?: string;
-  /** 可选：外部可插拔作曲服务 HTTP URL（如独立部署的 MIDI-GPT 服务） */
-  externalComposerUrl?: string;
-  /** 可选：外部作曲服务 Bearer Token */
-  externalComposerToken?: string;
   /** 单工程保留的最大本地快照数量 */
   maxSnapshotsPerProject: number;
   /** VPR 打包时 Project/Audio/* 音频条目的 ZIP 压缩策略（默认 STORE 零重压缩开销） */
@@ -104,12 +100,6 @@ export function loadBridgeConfig(_cwd?: string): BridgeConfig {
   }
   if (process.env.V6MCP_PROJECT_PATH) {
     config.defaultProjectPath = path.resolve(process.env.V6MCP_PROJECT_PATH);
-  }
-  if (process.env.V6MCP_EXTERNAL_COMPOSER_URL) {
-    config.externalComposerUrl = process.env.V6MCP_EXTERNAL_COMPOSER_URL.trim();
-  }
-  if (process.env.V6MCP_EXTERNAL_COMPOSER_TOKEN) {
-    config.externalComposerToken = process.env.V6MCP_EXTERNAL_COMPOSER_TOKEN.trim();
   }
   return config;
 }

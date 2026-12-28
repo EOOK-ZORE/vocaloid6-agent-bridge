@@ -6,17 +6,16 @@
 
 [![CI](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/EOOK-ZORE/vocaloid6-agent-bridge/actions/workflows/ci.yml) ![status](https://img.shields.io/badge/status-v1.1.0%20Release-brightgreen) ![platform](https://img.shields.io/badge/platform-Windows-green) ![runtime](https://img.shields.io/badge/Node.js-20.10%2B-blue) ![vpr](https://img.shields.io/badge/VPR-6.5.1%20verified-orange) ![license](https://img.shields.io/badge/license-MIT-blue)
 
-> **当前状态**：**v1.1.0 稳定版（Phase 0–4 + v1.1 P0–P2 全部交付并验收）**——已通过自动化测试套件与 **VOCALOID6 `6.12.0.1`** 真机全链路实测，覆盖无损 `.vpr` 往返、日/英/中三语混唱、AI 表现力与局部曲线、原生 `.svp`/MIDI/MusicXML/VSQX 曲谱流转（跨 `synthv-agent-bridge`）、音频轨与多 Part 结构管理、大工程分层快照与 `batch` 原子事务、窗口标题感知重载、轻量 CLI 子命令及两阶段干声质检。
+> **当前状态**：**精简聚焦底座（v1.2 开发中）**——已通过自动化测试套件与 **VOCALOID6 `6.12.0.1`** 真机全链路实测，聚焦无损 `.vpr` 往返、乐观锁与分层快照、`batch` 原子事务、服务端 `noteFields`/`where`/`diff` 减负、双通道声库/Style 索引、音频轨与多 Part 结构管理、`.svp`/`.mid` 跨引擎流转、静态预检与 BS.1770 干声质检、窗口标题感知重载及 Agent CLI。作曲、和声、词曲拆分、冷门谱面与深度音频对齐等由 Agent 更擅长或待深挖的能力已移出代码，思路统一沉淀在 [设计边界与想法文档](docs/ideas-and-deferred.md)。
 
 ## 核心功能
 
 - **`.vpr` 无损双向读写与音频轨管理**：原生建模 `type: 0`（经典轨）、`type: 1`（音频轨，支持 16/24/32-bit PCM 与 32-bit Float WAV 防削波转码导入、重采样、轨混音及孤立音频清理）与 `type: 2`（VOCALOID:AI 轨），100% 透传未知 JSON 字段与 `Project/Audio/` 附属素材
-- **安全编辑、分层快照与 `batch` 原子事务**：读写分离（`readOnly` / `writeIntent`）+ 文件 SHA-256 指纹乐观锁（`contextId`），大音频工程自动启用轻量 `json_delta` 分层快照与内容寻址 `blobs/` 去重，支持单 `contextId` 最多 50 步 `batch` 原子事务、Diff 预览与一键回滚
+- **安全编辑、分层快照与 `batch` 原子事务**：读写分离（`readOnly` / `writeIntent`）+ 流式 SHA-256 乐观锁（`contextId`）+ 集中式 PID 互斥锁，大音频工程自动启用轻量 `json_delta` 分层快照与内容寻址 `blobs/` 去重，支持单 `contextId` 最多 50 步 `batch` 原子事务、`dryRun` 预览、`expectedChangedFields` 核对与一键回滚
 - **双通道声库与 Style 预设索引**：自动读取 Windows 注册表识别本机扩展 V6 AI 声库，辅以单文件或递归目录扫描模板 `.vpr` 采集内置加密 `.vtb2` 声库、Style 预设字典（`stylePresetID` / `midiEffects`）及分声库舒适音域
-- **V6 AI 表现力、结构命令与曲线精调**：支持 12 项 Note 级 `aiExp`、`isAiVibratoEnabled`、Part 级 `VoiceColor(S5*)`、`Take`、`Breath`、`SingingSkill`、多 Part 结构管理命令（`add_track` / `create_part` / `split_part` / `set_style` / `transpose`）及区间局部自动化曲线操作
-- **分阶段多语种对齐（日 → 英 → 中）**：依托 V6 原生 `G2PAManager_*` 自动音素生成与 `isProtected` 显式锁定机制，结合 Note 级 `langID`（`0` / `1` / `4`）支持同 Part 多语种混唱
-- **轻量自动作曲与跨引擎曲谱导入**：保留纯 TypeScript 轻量规则/结构化旋律起稿（外部模型如 MIDI-GPT 仅作可插拔扩展口，不强绑 PyTorch），支持 Synthesizer V 原生 `.svp` 及 MIDI / MusicXML / VSQX 体检预览与单声部安全导入
-- **两阶段音频客观质检与轻量 CLI**：通过热文件夹监听手动导出的干声 WAV（BS.1770 LUFS/LRA 轻量质检 + YIN F0 乐谱—音频深度对齐），并配套 `doctor` / `inspect` / `preflight` / `open` 轻量 CLI 与窗口标题感知热重载指引
+- **V6 AI 表现力、结构命令与曲线精调**：支持 12 项 Note 级 `aiExp`（含 `where` 条件筛选、`dryRun` 预览与 `neutral` 归零）、`isAiVibratoEnabled`、Part 级 `VoiceColor(S5*)`、`Take`、`Breath`、`SingingSkill`、多 Part 结构管理命令（`add_track` / `create_part` / `split_part` / `set_style` / `transpose`）及区间局部自动化曲线操作
+- **低约束多语种歌词写入与跨引擎流转**：`set_lyrics` 直接接受 Agent 切分好的逐音符歌词/音素/语种数组（`0`=日、`1`=英、`4`=中），Bridge 仅守住非空 `phoneme` 门禁、非日语 `"-"` 延音锁定与 AI 轨 `langIDs` 同步；支持 Synthesizer V 原生 `.svp` 与标准 MIDI (`.mid`) 体检、单声部导入与导出
+- **客观体检与窗口感知 CLI**：内置静态工程预检（`preflight`）与热文件夹干声 BS.1770 LUFS/LRA/削波/静音客观质检（`wav_basic` / `watch_folder`），并配套 `doctor` / `inspect` / `preflight` / `open` 轻量 CLI 与窗口标题感知 `File → Revert` 指引
 
 ### 聚合工具面
 
@@ -110,7 +109,7 @@ npm start           # 启动 MCP stdio 服务
 
 ```powershell
 vocaloid6-agent-bridge doctor [--clean-locks]     # 环境、声库、锁状态与 MCP 客户端配置自检
-vocaloid6-agent-bridge inspect song.vpr           # 快速查看 .vpr 工程或 .svp/.mid/.musicxml/.vsqx 曲谱摘要
+vocaloid6-agent-bridge inspect song.vpr           # 快速查看 .vpr 工程或 .svp/.mid 曲谱摘要
 vocaloid6-agent-bridge preflight song.vpr         # 静态工程体检（支持 --min-pitch / --max-pitch / --strict）
 vocaloid6-agent-bridge open song.vpr              # 状态与窗口标题感知唤起 VOCALOID6 或输出 Revert/Open 指引
 ```
@@ -147,6 +146,7 @@ vocaloid6-agent-bridge/
 ├── .github/                  CI 多平台矩阵工作流、Issue/PR 模板与 Dependabot 配置
 ├── docs/
 │   ├── cross-engine-workflow.md  与 synthv-agent-bridge 跨引擎双向协作指南
+│   ├── ideas-and-deferred.md     设计边界、移出模块原因与后续构想沉淀
 │   ├── milestone-v1.0.0.md   v1.0.0 阶段总结、真实场景复盘与 v1.1 交付状态
 │   ├── project-plan.md       项目方案策划书（含 V6.12.0.1 / VPR 6.5.1 实测基线）
 │   ├── prompt-cookbook.md    起稿、精修、三语混唱与深度质检提示词示例集
@@ -166,12 +166,9 @@ vocaloid6-agent-bridge/
 │   ├── vpr/                  无损 ZIP 归档、音频轨导入混音、多 Part 结构管理、phoneme 门禁与 Diff
 │   ├── guard/                SHA-256 乐观锁上下文与分层快照/CAS 音频回滚栈
 │   ├── voicebanks/           双通道声库索引（Windows 注册表 + 模板/Style/舒适音域缓存）
-│   ├── lyrics/               日/英/中词曲对齐、汉字/拼音预处理与 G2PA 协同
-│   ├── tuning/               VOCALOID:AI 12 项 aiExp、midiEffects 与区间局部曲线变换
-│   ├── harmony/              自然调内和声 AI 轨生成
-│   ├── score/                原生 .svp、MIDI、MusicXML、VSQX 导入与 SMF MIDI 导出
-│   ├── compose/              纯 TS 轻量结构化起稿与可插拔外部 HTTP 作曲 Provider
-│   ├── review/               静态工程预检、热文件夹 BS.1770 质检与 YIN F0 乐谱—音频对齐
+│   ├── tuning/               VOCALOID:AI 12 项 aiExp、where 过滤、midiEffects 与区间局部曲线变换
+│   ├── score/                原生 .svp 与标准 MIDI (.mid) 导入及 SMF MIDI 导出
+│   ├── review/               静态工程预检与热文件夹 BS.1770 干声客观质检
 │   ├── editor/               窗口标题感知 VOCALOID6 唤起与 File → Revert/Open 指引
 │   └── tools/                v6_status / v6_describe / v6_query / v6_command / v6_review / v6_editor
 ├── tests/                    Vitest 单元测试、MCP stdio 端到端测试与脱敏 .vpr 夹具
@@ -187,6 +184,7 @@ vocaloid6-agent-bridge/
 
 | 文档 | 内容 |
 | --- | --- |
+| [ideas-and-deferred.md](docs/ideas-and-deferred.md) | 设计边界说明，以及作曲/和声/词曲拆分/深度音频对齐等移出代码的想法沉淀 |
 | [milestone-v1.2.md](docs/milestone-v1.2.md) | v1.2 开发进度、真实工程 Token 对照和后续验收计划 |
 | [milestone-v1.0.0.md](docs/milestone-v1.0.0.md) | v1.0.0 阶段性进展总结、真实业务演练复盘与 v1.1+ 后续待完善路线图 |
 | [project-plan.md](docs/project-plan.md) | 完整项目背景、需求边界、架构设计、八大模块规划、分阶段验收标准与 V6 真机实测结论 |

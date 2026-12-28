@@ -474,7 +474,7 @@ describe("P0-3: 结构级管理命令（Track/Part/Style/移调）与多 Part �
         trackIndex: 0,
         barStart: 1,
         barEnd: 3,
-        preset: "natural_ballad",
+        aiExpSet: { amplitudeWhole: 0.46, amplitudeStart: 0.44 },
       },
     });
     const tuneDetails = (unwrapOk(tuneRes) as { details: { affectedPartIndices: number[]; modifiedNoteCount: number } }).details;
@@ -494,27 +494,7 @@ describe("P0-3: 结构级管理命令（Track/Part/Style/移调）与多 Part �
     });
     expect((unwrapOk(effRes) as { details: { affectedPartIndices: number[] } }).details.affectedPartIndices).toEqual([0, 1]);
 
-    // 6. generate_harmony 跨多 Part 生成同名分段和声 AI 轨
-    ctx = await getWriteContext(runtime, vprPath);
-    const harmRes = await handleCommand(runtime, {
-      action: "generate_harmony",
-      contextId: ctx,
-      args: {
-        projectPath: vprPath,
-        sourceTrackIndex: 0,
-        sourcePartIndex: "all",
-        key: "D",
-        interval: "third_above",
-      },
-    });
-    expect(harmRes.ok).toBe(true);
-    arc = await readVprArchive(vprPath);
-    expect(arc.sequence.tracks).toHaveLength(2);
-    expect(arc.sequence.tracks[1]!.parts).toHaveLength(2);
-    expect(arc.sequence.tracks[1]!.parts[0]!.name).toBe("verse");
-    expect(arc.sequence.tracks[1]!.parts[1]!.name).toBe("chorus");
-
-    // 7. add_track + delete_track
+    // 6. add_track + delete_track
     ctx = await getWriteContext(runtime, vprPath);
     await handleCommand(runtime, {
       action: "add_track",
@@ -522,45 +502,18 @@ describe("P0-3: 结构级管理命令（Track/Part/Style/移调）与多 Part �
       args: { projectPath: vprPath, trackName: "Extra Track", voice: "BLPN54Z9CDYTPLCB" },
     });
     arc = await readVprArchive(vprPath);
-    expect(arc.sequence.tracks).toHaveLength(3);
+    expect(arc.sequence.tracks).toHaveLength(2);
 
     ctx = await getWriteContext(runtime, vprPath);
     await handleCommand(runtime, {
       action: "delete_track",
       contextId: ctx,
-      args: { projectPath: vprPath, trackIndex: 2 },
+      args: { projectPath: vprPath, trackIndex: 1 },
     });
     arc = await readVprArchive(vprPath);
-    expect(arc.sequence.tracks).toHaveLength(2);
+    expect(arc.sequence.tracks).toHaveLength(1);
 
-    // 8. score_audio_align 跨多 Part 全轨自动对齐验证（120 BPM => 1 beat = 0.5s, bar 2 = 2.0s）
-    const dryWavPath = path.join(dir, "dry_multipart.wav");
-    await fs.writeFile(
-      dryWavPath,
-      buildMultiNoteDryWav(
-        [
-          { startSec: 0.0, endSec: 0.45, midi: 62 },
-          { startSec: 0.5, endSec: 0.95, midi: 66 },
-          { startSec: 2.0, endSec: 2.45, midi: 69 },
-          { startSec: 2.5, endSec: 2.95, midi: 74 },
-        ],
-        3.5,
-      ),
-    );
-    const alignRes = await handleReview(runtime, {
-      operation: "score_audio_align",
-      args: { projectPath: vprPath, wavPath: dryWavPath, trackIndex: 0 },
-    });
-    const alignment = (unwrapOk(alignRes) as { alignment: { partIndex: string | number; partsAnalyzed: number[]; summary: { totalNotes: number; matchedNotes: number; missingNotes: number }; notes: Array<{ partIndex?: number; partName?: string }> } }).alignment;
-    expect(alignment.partIndex).toBe("all");
-    expect(alignment.partsAnalyzed).toEqual([0, 1]);
-    expect(alignment.summary.totalNotes).toBe(4);
-    expect(alignment.summary.matchedNotes).toBe(4);
-    expect(alignment.summary.missingNotes).toBe(0);
-    expect(alignment.notes[2]!.partIndex).toBe(1);
-    expect(alignment.notes[2]!.partName).toBe("chorus");
-
-    // 9. 验证所有新增 action 均已在 v6_describe 注册
+    // 7. 验证所有核心结构 action 均已在 v6_describe 注册
     for (const act of [
       "add_audio_track",
       "remove_audio_track",
