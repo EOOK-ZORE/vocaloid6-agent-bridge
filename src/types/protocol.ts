@@ -5,6 +5,7 @@ import type { VprMidiEffect } from "./vpr.js";
  */
 
 export type BridgeErrorCode =
+  | "BRIDGE_BUSY"
   | "INVALID_ARGS"
   | "PROJECT_NOT_FOUND"
   | "PROJECT_PARSE_ERROR"
@@ -108,6 +109,21 @@ export interface SnapshotRecord {
   savedAudioCopyBytes?: number;
 }
 
+export interface PartDiffBreakdown {
+  trackIndex: number;
+  partIndex: number;
+  notesAdded: number;
+  notesRemoved: number;
+  notesModified: number;
+  fieldChanges: Record<string, number>;
+  partLevelChanges?: string[];
+}
+
+export interface TrackDiffBreakdown {
+  trackIndex: number;
+  fields: string[];
+}
+
 export interface EditDiffSummary {
   changed: boolean;
   beforeSha256: string;
@@ -117,6 +133,14 @@ export interface EditDiffSummary {
   notesAdded: number;
   notesRemoved: number;
   notesModified: number;
+  /** 全工程按字段汇总的变更计数（如 aiExp.amplitudeStart: 625） */
+  fieldChanges?: Record<string, number>;
+  /** 发生变更的 Part 明细（无变更 Part 不返回） */
+  byPart?: PartDiffBreakdown[];
+  /** 轨道级属性变化明细 */
+  trackLevelChanges?: TrackDiffBreakdown[];
+  /** 当指定 expectedChangedFields 时，检出的非目标字段变化 */
+  nonTargetFieldChanges?: Record<string, number>;
   summary: string;
 }
 

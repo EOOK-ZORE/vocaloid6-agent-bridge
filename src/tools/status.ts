@@ -62,11 +62,6 @@ export async function handleStatus(
       audioZipCompression: runtime.config.audioZipCompression,
       tieredSnapshotThresholdBytes: runtime.config.tieredSnapshotThresholdBytes,
     },
-    composerProvider: {
-      defaultEngine: runtime.config.externalComposerUrl ? "external_http (fallback: builtin)" : "builtin",
-      externalConfigured: Boolean(runtime.config.externalComposerUrl),
-      externalUrl: runtime.config.externalComposerUrl ?? null,
-    },
     editor,
     activeProject,
     voicebanks: {

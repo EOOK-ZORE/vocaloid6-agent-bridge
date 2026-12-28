@@ -19,6 +19,7 @@ export class BridgeRuntime {
       ? {
           stateDir: resolvedStateDir,
           snapshotsDir: path.join(resolvedStateDir, "snapshots"),
+          locksDir: path.join(resolvedStateDir, "locks"),
           voicebankCachePath: path.join(resolvedStateDir, "voicebanks.local.json"),
           watchDir: path.join(resolvedStateDir, "watch"),
         }
@@ -29,7 +30,14 @@ export class BridgeRuntime {
       ...config,
       stateDir: resolvedStateDir,
     };
-    this.contextGuard = new ContextGuard();
+    this.contextGuard = new ContextGuard(
+      this.config.persistContexts
+        ? {
+            persistPath: path.join(this.config.stateDir, "contexts.json"),
+            persistTtlMs: this.config.contextTtlMinutes * 60 * 1000,
+          }
+        : {},
+    );
     this.snapshotStore = new SnapshotStore(
       this.config.snapshotsDir,
       this.config.maxSnapshotsPerProject,
@@ -50,12 +58,16 @@ export class BridgeRuntime {
         "未指定 projectPath，且当前尚未绑定活动工程。",
         {
           recoveryHint:
-            "请传入 projectPath 参数，或先调用 v6_editor(operation='bind_project') / v6_command(action='create_project') 绑定一个 .vpr 文件。",
+            "请传入 projectPath 参数（CLI 可用 --project），或先调用 v6_editor(operation='bind_project') / v6_command(action='create_project') 绑定一个 .vpr 文件。",
         },
       );
     }
     return path.resolve(target);
   }
+}
+
+export function stringifyPayload(payload: unknown, pretty: boolean): string {
+  return pretty ? JSON.stringify(payload, null, 2) : JSON.stringify(payload);
 }
 
 export function okResult<T extends Record<string, unknown>>(

@@ -1,17 +1,13 @@
 import fs from "node:fs/promises";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { prepareLyricsUnified } from "../src/lyrics/align.js";
-import { prepareChineseLyrics } from "../src/lyrics/chinese.js";
 import { analyzeWavBasic } from "../src/review/audio-qc.js";
 import { runStaticPreflight } from "../src/review/preflight.js";
 import { BridgeRuntime } from "../src/runtime.js";
 import { handleCommand } from "../src/tools/command.js";
 import { handleReview } from "../src/tools/review.js";
 import type { VprVocalPart } from "../src/types/vpr.js";
-import { readVprArchive } from "../src/vpr/archive.js";
 import { createSanitizedBaselineSequence } from "./fixtures/make-fixture.js";
 
 const tempDirs: string[] = [];
@@ -63,54 +59,7 @@ function buildStereoWav(left: number[], right: number[], sampleRate = 44100): Bu
   return buf;
 }
 
-describe("Phase 3: 中文拼音、三语混唱、增强预检、BS.1770 质检与外部作曲 Provider", () => {
-  it("中文转拼音支持上下文多音字消歧、ü->v 规范化与 customPinyin 自定义词典", () => {
-    const res = prepareChineseLyrics("快乐音乐绿月重逢-", {
-      customPinyin: { 重逢: "chong feng" },
-    });
-    expect(res.units.map((u) => u.lyric)).toEqual([
-      "kuai",
-      "le",
-      "yin",
-      "yue",
-      "lv",
-      "yue",
-      "chong",
-      "feng",
-      "-",
-    ]);
-    expect(res.units.every((u) => u.langID === 4)).toBe(true);
-    // 普通拼音交 G2PA，延音符显式锁定 '-'
-    expect(res.units[0]).toMatchObject({ phoneme: "a", isProtected: false });
-    expect(res.units[8]).toMatchObject({ lyric: "-", phoneme: "-", isProtected: true });
-  });
-
-  it("三语混唱支持内联 [ja]/[en]/[zh] 标签与自动脚本切分，精确输出 Note 级 langID (0/1/4)", () => {
-    const mixedTagged = prepareLyricsUnified("[ja]桜さく [en]beautiful [zh]月光", {
-      lang: "mixed",
-      readings: { 桜: "さくら" },
-    });
-    expect(mixedTagged.detectedLang).toBe("mixed");
-    expect(mixedTagged.langIDsUsed).toEqual([0, 1, 4]);
-    expect(mixedTagged.units.map((u) => `${u.lyric}:${u.langID}`)).toEqual([
-      "さ:0",
-      "く:0",
-      "ら:0",
-      "さ:0",
-      "く:0",
-      "beau:1",
-      "ti:1",
-      "ful:1",
-      "yue:4",
-      "guang:4",
-    ]);
-
-    const autoMixed = prepareLyricsUnified("さくら love 月光");
-    expect(autoMixed.detectedLang).toBe("mixed");
-    expect(autoMixed.langIDsUsed).toEqual([0, 1, 4]);
-    expect(autoMixed.units.map((u) => u.lyric)).toEqual(["さ", "く", "ら", "love", "yue", "guang"]);
-  });
-
+describe("Phase 3: 增强静态预检、BS.1770 干声客观质检与热文件夹自动绑定", () => {
   it("增强静态预检检出曲线越界、多语种声明缺失、超大跳进与超长无换气乐句", () => {
     const seq = createSanitizedBaselineSequence();
     const part = seq.tracks[0]!.parts[0] as VprVocalPart;
@@ -144,19 +93,18 @@ describe("Phase 3: 中文拼音、三语混唱、增强预检、BS.1770 质检�
     const { dir, watchDir, runtime } = await makeTempEnv();
     const vprPath = path.join(dir, "zh_song.vpr");
 
-    // 1. 先生成一份中文 AI 轨工程（自动向 watchStore 登记最新 SHA-256）
-    const draft = await handleCommand(runtime, {
-      action: "compose_draft",
+    // 1. 先创建一份 AI 轨工程（自动向 watchStore 登记最新 SHA-256）
+    const created = await handleCommand(runtime, {
+      action: "create_project",
       args: {
         projectPath: vprPath,
-        lyrics: "月光照亮夜空",
-        lang: "zh",
+        bpm: 120,
         voice: "BLPN54Z9CDYTPLCB",
       },
     });
-    expect(draft.ok).toBe(true);
-    if (!draft.ok) return;
-    const expectedVprSha = String(draft.data.fileSha256);
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const expectedVprSha = String(created.data.fileSha256);
 
     // 2. 模拟用户在 V6 手动导出 4 秒立体声干声到热文件夹（0.5s 静音 + 3.0s 1kHz 正弦 + 0.5s 静音，且左右声道显著失衡）
     const sr = 44100;
@@ -197,89 +145,5 @@ describe("Phase 3: 中文拼音、三语混唱、增强预检、BS.1770 质检�
     expect(rep.lraLu).not.toBeNull();
     expect(rep.channelBalanceDb!).toBeLessThan(-10);
     expect(rep.warnings.some((w) => w.includes("声道不平衡"))).toBe(true);
-  });
-
-  it("可插拔外部作曲 Provider：成功对接本地 HTTP 服务 + 不可达时优雅降级内置引擎", async () => {
-    const { dir, runtime } = await makeTempEnv();
-
-    // 启动轻量本地 HTTP Mock 外部作曲服务
-    const server = http.createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk) => {
-        body += chunk;
-      });
-      req.on("end", () => {
-        const parsed = JSON.parse(body) as { units: Array<{ lyric: string; langID: number }> };
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            bpm: 126,
-            notes: parsed.units.map((u, idx) => ({
-              pos: 1920 + idx * 480,
-              duration: 480,
-              number: 60 + idx * 2,
-              lyric: u.lyric,
-              langID: u.langID,
-            })),
-          }),
-        );
-      });
-    });
-
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-    const addr = server.address();
-    const port = typeof addr === "object" && addr ? addr.port : 0;
-
-    try {
-      const extOut = path.join(dir, "ext_draft.vpr");
-      const extRes = await handleCommand(runtime, {
-        action: "compose_draft",
-        args: {
-          projectPath: extOut,
-          lyrics: "星光",
-          lang: "zh",
-          voice: "BLPN54Z9CDYTPLCB",
-          engine: "external",
-          providerUrl: `http://127.0.0.1:${port}/compose`,
-        },
-      });
-      expect(extRes.ok).toBe(true);
-      if (!extRes.ok) return;
-      const meta = extRes.data.composeMeta as { providerUsed: string; fallbackApplied: boolean; bpm: number };
-      expect(meta.providerUsed).toBe("external_http");
-      expect(meta.fallbackApplied).toBe(false);
-      expect(meta.bpm).toBe(126);
-
-      const loaded = await readVprArchive(extOut);
-      const notes = (loaded.sequence.tracks[0]!.parts[0] as VprVocalPart).notes!;
-      expect(notes.map((n) => ({ lyric: n.lyric, pitch: n.number, langID: n.langID }))).toEqual([
-        { lyric: "xing", pitch: 60, langID: 4 },
-        { lyric: "guang", pitch: 62, langID: 4 },
-      ]);
-
-      // 不可达端口自动降级 builtin
-      const fbOut = path.join(dir, "fb_draft.vpr");
-      const fbRes = await handleCommand(runtime, {
-        action: "compose_draft",
-        args: {
-          projectPath: fbOut,
-          lyrics: "月光",
-          lang: "zh",
-          voice: "BLPN54Z9CDYTPLCB",
-          engine: "external",
-          providerUrl: "http://127.0.0.1:1/unreachable",
-          fallbackToBuiltin: true,
-        },
-      });
-      expect(fbRes.ok).toBe(true);
-      if (!fbRes.ok) return;
-      expect((fbRes.data.composeMeta as { providerUsed: string; fallbackApplied: boolean })).toMatchObject({
-        providerUsed: "builtin",
-        fallbackApplied: true,
-      });
-      expect(fbRes.warnings?.some((w) => w.includes("自动降级"))).toBe(true);
-    } finally {
-      server.close();
-    }
   });
 });

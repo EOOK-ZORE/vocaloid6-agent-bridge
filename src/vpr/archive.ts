@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import JSZip from "jszip";
@@ -83,9 +84,17 @@ export function computeSha256(buf: Buffer | Uint8Array): string {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
+/**
+ * 流式计算磁盘文件 SHA-256，避免对数百 MB 含伴奏 .vpr 整块读入内存。
+ */
 export async function computeFileSha256(filePath: string): Promise<string> {
-  const buf = await fs.readFile(filePath);
-  return computeSha256(buf);
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash("sha256");
+    const stream = fsSync.createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 /**
@@ -101,7 +110,7 @@ export async function readVprArchive(filePath: string): Promise<LoadedVprArchive
     if (code === "ENOENT") {
       throw new BridgeError("PROJECT_NOT_FOUND", `VPR 文件不存在: ${absPath}`, {
         details: { projectPath: absPath },
-        recoveryHint: "请检查工程路径是否正确，或先使用 v6_command(create_project / compose_draft) 创建新工程。",
+        recoveryHint: "请检查工程路径是否正确，或先使用 v6_command(create_project) 创建新工程。",
       });
     }
     throw new BridgeError("PROJECT_PARSE_ERROR", `读取 VPR 文件失败: ${(err as Error).message}`, {
@@ -231,6 +240,7 @@ export async function writePackedVprAtomic(
   filePath: string,
   buffer: Buffer,
   precomputedSha256?: string,
+  beforeReplace?: () => Promise<void>,
 ): Promise<{ filePath: string; sha256: string; sizeBytes: number }> {
   const absPath = path.resolve(filePath);
   const dir = path.dirname(absPath);
@@ -257,6 +267,7 @@ export async function writePackedVprAtomic(
     let lastErr: unknown;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        await beforeReplace?.();
         await fs.rename(tmpPath, absPath);
         replaced = true;
         break;

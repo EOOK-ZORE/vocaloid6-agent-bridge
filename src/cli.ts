@@ -6,7 +6,14 @@ import {
   openOrGuideReload,
   type EditorEnvironmentStatus,
 } from "./editor/vocaloid6.js";
-import { BridgeRuntime, runToolSafely } from "./runtime.js";
+import { cleanStaleLocks, inspectLocks } from "./guard/lock.js";
+import { BridgeRuntime, runToolSafely, stringifyPayload } from "./runtime.js";
+import {
+  dispatchBridgeCall,
+  isBridgeToolName,
+  type BridgeCall,
+  type BridgeToolName,
+} from "./tools/dispatch.js";
 import { handleQuery } from "./tools/query.js";
 import { handleReview } from "./tools/review.js";
 import { handleStatus } from "./tools/status.js";
@@ -52,10 +59,6 @@ export interface McpRegistrationReport {
 const SCORE_EXTENSIONS = new Set([
   ".mid",
   ".midi",
-  ".musicxml",
-  ".xml",
-  ".mxl",
-  ".vsqx",
   ".svp",
 ]);
 
@@ -392,6 +395,8 @@ export interface RunCliOptions {
   cwd?: string;
   configCandidatesOverride?: McpHostConfigCandidate[];
   editorStatusOverride?: EditorEnvironmentStatus;
+  /** 测试注入：读取标准输入全部内容（用于 --args -） */
+  readStdin?: () => Promise<string>;
 }
 
 interface ParsedFlags {
@@ -399,6 +404,7 @@ interface ParsedFlags {
   json: boolean;
   strict: boolean;
   noJaHints: boolean;
+  cleanLocks: boolean;
   minPitch?: string;
   maxPitch?: string;
   minNoteMs?: number;
@@ -411,6 +417,7 @@ function parseCliArgs(args: string[]): ParsedFlags {
   let json = false;
   let strict = false;
   let noJaHints = false;
+  let cleanLocks = false;
   let minPitch: string | undefined;
   let maxPitch: string | undefined;
   let minNoteMs: number | undefined;
@@ -423,6 +430,8 @@ function parseCliArgs(args: string[]): ParsedFlags {
       strict = true;
     } else if (tok === "--no-ja-hints") {
       noJaHints = true;
+    } else if (tok === "--clean-locks") {
+      cleanLocks = true;
     } else if (tok === "--min-pitch" && args[i + 1] !== undefined) {
       minPitch = args[++i]!;
     } else if (tok.startsWith("--min-pitch=")) {
@@ -446,7 +455,7 @@ function parseCliArgs(args: string[]): ParsedFlags {
     }
   }
 
-  const parsed: ParsedFlags = { positionals, json, strict, noJaHints, configPaths };
+  const parsed: ParsedFlags = { positionals, json, strict, noJaHints, cleanLocks, configPaths };
   if (minPitch !== undefined) parsed.minPitch = minPitch;
   if (maxPitch !== undefined) parsed.maxPitch = maxPitch;
   if (minNoteMs !== undefined) parsed.minNoteMs = minNoteMs;
@@ -457,13 +466,30 @@ function formatHelpText(): string {
   return [
     `vocaloid6-agent-bridge CLI (v${CLI_VERSION})`,
     "",
-    "Usage:",
-    "  vocaloid6-agent-bridge                          Start MCP stdio server (default)",
-    "  vocaloid6-agent-bridge doctor [--json] [--config <path>]",
-    "  vocaloid6-agent-bridge --doctor [--json]        Environment & MCP host registration check",
+    "MCP Server (default when no subcommand is given):",
+    "  vocaloid6-agent-bridge                          Start MCP stdio server (default, 6 tools)",
+    "  vocaloid6-agent-bridge --lite                   Start MCP stdio server in lite profile (single `v6` tool)",
+    "",
+    "Shortcuts (for humans; add --json for structured output):",
+    "  vocaloid6-agent-bridge doctor [--json] [--clean-locks] [--config <path>]",
+    "  vocaloid6-agent-bridge --doctor [--json]        Environment, lock & MCP host registration check",
     "  vocaloid6-agent-bridge preflight <file.vpr> [--min-pitch F3] [--max-pitch A5] [--no-ja-hints] [--strict] [--json]",
-    "  vocaloid6-agent-bridge inspect <file.vpr|score> Inspect .vpr overview or MIDI/MusicXML/VSQX/.svp score [--json]",
+    "  vocaloid6-agent-bridge inspect <file.vpr|score> Inspect .vpr overview or MIDI/.svp score [--json]",
     "  vocaloid6-agent-bridge open <file.vpr> [--json] Open in VOCALOID6 or print window-aware Revert/Open guidance",
+    "",
+    "Agent CLI (six-verb JSON interface; same guards as MCP; write contexts persist across processes):",
+    "  vocaloid6-agent-bridge status",
+    "  vocaloid6-agent-bridge describe [--list | action [--brief]]",
+    "  vocaloid6-agent-bridge query <action>   [--project p.vpr] [--write] [--fields a,b] [args]",
+    "  vocaloid6-agent-bridge command <action> [--project p.vpr] --context <id> [--must-change] [args]",
+    "  vocaloid6-agent-bridge review [preflight|wav_basic|watch_folder] [args]",
+    "  vocaloid6-agent-bridge editor [bind_project|open_or_reload|revert_guide] [--project p.vpr]",
+    "",
+    "  args : --args-file ops.json | --args @ops.json | --args - (stdin) | --args '<json>' | --set key=value (repeatable)",
+    "  out  : --out result.json  create a new JSON file outside bridge state and print a summary",
+    "         --summary          print summary only (no file)",
+    "         --pretty           indent JSON output",
+    "",
     "  vocaloid6-agent-bridge --help | --version",
     "",
   ].join("\n");
@@ -490,6 +516,14 @@ async function runDoctorCommand(
     inspectMcpHostRegistrations(entryPath, regOpts),
   ]);
 
+  const lockCheck = flags.cleanLocks
+    ? cleanStaleLocks(runtime.config.stateDir, runtime.config.locksDir)
+    : {
+        inspected: inspectLocks(runtime.config.stateDir, runtime.config.locksDir),
+        removed: [] as string[],
+        keptActive: [] as string[],
+      };
+
   if (!status.ok) {
     return {
       exitCode: 1,
@@ -497,10 +531,22 @@ async function runDoctorCommand(
     };
   }
 
+  const staleLockCount = lockCheck.inspected.filter((l) => l.stale).length;
+  const activeLockCount = lockCheck.inspected.filter((l) => !l.stale).length;
+
   const enrichedPayload = {
     ...status,
     data: {
       ...status.data,
+      locks: {
+        locksDir: runtime.config.locksDir,
+        total: lockCheck.inspected.length,
+        activeCount: activeLockCount,
+        staleCount: staleLockCount,
+        cleaned: flags.cleanLocks,
+        removed: lockCheck.removed,
+        items: lockCheck.inspected,
+      },
       mcpRegistration,
     },
   };
@@ -540,7 +586,6 @@ async function runDoctorCommand(
       }>;
     };
     stylePresets?: { total: number; cachedCount: number };
-    composerProvider: { defaultEngine: string; externalConfigured: boolean; externalUrl: string | null };
     watchFolder: { dir: string; wavCount: number };
   };
 
@@ -580,9 +625,27 @@ async function runDoctorCommand(
       }),
     `Style Presets : ${data.stylePresets?.cachedCount ?? 0} cached / ${data.stylePresets?.total ?? 0} total`,
     `Audio ZIP     : ${data.bridge.audioZipCompression ?? "STORE"}`,
-    `Composer      : ${data.composerProvider.defaultEngine}${data.composerProvider.externalUrl ? ` -> ${data.composerProvider.externalUrl}` : ""}`,
     `Watch Folder  : ${data.watchFolder.dir} (${data.watchFolder.wavCount} WAVs)`,
     `State Dir     : ${data.bridge.stateDir}`,
+    `Locks         : ${activeLockCount} active, ${staleLockCount} stale${flags.cleanLocks ? ` (cleaned ${lockCheck.removed.length})` : ""}`,
+  );
+  if (lockCheck.inspected.length > 0) {
+    for (const item of lockCheck.inspected) {
+      const tag = item.stale
+        ? (lockCheck.removed.includes(item.lockFile) ? "[CLEANED]" : "[STALE]")
+        : item.alive
+          ? "[ACTIVE]"
+          : "[UNKNOWN]";
+      const owner = item.metadata
+        ? `PID=${item.metadata.pid}${item.metadata.action ? ` action=${item.metadata.action}` : ""}${item.metadata.projectPath ? ` project=${item.metadata.projectPath}` : ""}`
+        : "unreadable metadata";
+      lines.push(`  ${tag} ${path.basename(item.lockFile)} (${owner})`);
+    }
+    if (!flags.cleanLocks && staleLockCount > 0) {
+      lines.push("  * Run `vocaloid6-agent-bridge doctor --clean-locks` to safely remove stale locks.");
+    }
+  }
+  lines.push(
     "",
     `MCP Host Config Check (${mcpRegistration.healthyCount} healthy / ${mcpRegistration.registeredCount} registered / ${mcpRegistration.checkedExistingFiles} config files scanned):`,
   );
@@ -736,7 +799,7 @@ async function runInspectCommand(
       ok: false,
       error: {
         code: "INVALID_ARGS",
-        message: "inspect 子命令需要提供 .vpr 或曲谱路径 (.mid/.musicxml/.vsqx/.svp)，例如: vocaloid6-agent-bridge inspect song.vpr",
+        message: "inspect 子命令需要提供 .vpr 或曲谱路径 (.mid/.svp)，例如: vocaloid6-agent-bridge inspect song.vpr",
       },
     };
     return {
@@ -895,7 +958,7 @@ async function runInspectCommand(
 
   const err = new BridgeError(
     "INVALID_ARGS",
-    `inspect 不支持的文件类型 "${ext || "(无扩展名)"}"，支持 .vpr / .mid / .musicxml / .xml / .mxl / .vsqx / .svp。`,
+    `inspect 不支持的文件类型 "${ext || "(无扩展名)"}"，支持 .vpr / .mid / .svp。`,
   );
   const failure = { ok: false, error: { code: err.code, message: err.message } };
   return {
@@ -974,6 +1037,405 @@ async function runOpenCommand(
   return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
 }
 
+// ───────────────────────── Agent CLI（与 MCP 等价的读写入口） ─────────────────────────
+
+interface AgentCliFlags {
+  positionals: string[];
+  argsSources: string[];
+  sets: Array<[string, string]>;
+  project?: string;
+  contextId?: string;
+  write: boolean;
+  mustChange: boolean;
+  view?: "summary" | "list" | "brief";
+  fields?: string[];
+  out?: string;
+  pretty: boolean;
+}
+
+function parseAgentCliFlags(args: string[]): AgentCliFlags {
+  const flags: AgentCliFlags = {
+    positionals: [],
+    argsSources: [],
+    sets: [],
+    write: false,
+    mustChange: false,
+    pretty: false,
+  };
+
+  const takeValue = (tok: string, name: string, i: number): [string, number] => {
+    if (tok.startsWith(`${name}=`)) return [tok.slice(name.length + 1), i];
+    const next = args[i + 1];
+    if (next === undefined) {
+      throw new BridgeError("INVALID_ARGS", `参数 ${name} 缺少取值。`);
+    }
+    return [next, i + 1];
+  };
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    const name = tok.includes("=") ? tok.slice(0, tok.indexOf("=")) : tok;
+    let value: string;
+    switch (name) {
+      case "--args":
+        [value, i] = takeValue(tok, name, i);
+        flags.argsSources.push(value);
+        break;
+      case "--args-file":
+        [value, i] = takeValue(tok, name, i);
+        flags.argsSources.push(`@${value}`);
+        break;
+      case "--set": {
+        [value, i] = takeValue(tok, name, i);
+        const eq = value.indexOf("=");
+        if (eq <= 0) {
+          throw new BridgeError("INVALID_ARGS", `--set 需要 key=value 形式，收到: ${value}`);
+        }
+        flags.sets.push([value.slice(0, eq), value.slice(eq + 1)]);
+        break;
+      }
+      case "--project":
+        [value, i] = takeValue(tok, name, i);
+        flags.project = value;
+        break;
+      case "--context":
+        [value, i] = takeValue(tok, name, i);
+        flags.contextId = value;
+        break;
+      case "--fields":
+        [value, i] = takeValue(tok, name, i);
+        flags.fields = value
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        break;
+      case "--summary":
+      case "--list":
+      case "--brief":
+        if (flags.view || tok !== name) throw new BridgeError("INVALID_ARGS", "请选择一种输出模式。");
+        flags.view = name === "--summary" ? "summary" : name === "--brief" ? "brief" : "list";
+        break;
+      case "--out":
+        [value, i] = takeValue(tok, name, i);
+        if (!value.trim() || flags.out) throw new BridgeError("INVALID_ARGS", "需要唯一的 --out 路径。");
+        flags.out = value;
+        break;
+      case "--write":
+        flags.write = true;
+        break;
+      case "--must-change":
+        flags.mustChange = true;
+        break;
+      case "--pretty":
+        flags.pretty = true;
+        break;
+      case "--json":
+        // Agent CLI 恒为 JSON 输出，兼容老习惯直接忽略
+        break;
+      default:
+        if (tok.startsWith("--")) {
+          throw new BridgeError("INVALID_ARGS", `未知参数: ${tok}`, {
+            recoveryHint: "运行 vocaloid6-agent-bridge --help 查看可用参数。",
+          });
+        }
+        flags.positionals.push(tok);
+    }
+  }
+  return flags;
+}
+
+/** --set 取值：能按 JSON 解析（数字/布尔/null/数组/对象）就按 JSON，否则视为字符串。 */
+function parseSetValue(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+async function readAllStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function loadArgsSource(
+  source: string,
+  options: RunCliOptions,
+  cwd: string,
+): Promise<Record<string, unknown>> {
+  let text: string;
+  let label: string;
+  if (source === "-") {
+    text = await (options.readStdin ?? readAllStdin)();
+    label = "stdin";
+  } else if (source.startsWith("@")) {
+    const filePath = path.resolve(cwd, source.slice(1));
+    try {
+      text = await fs.readFile(filePath, "utf8");
+    } catch {
+      throw new BridgeError("INVALID_ARGS", `无法读取参数文件: ${filePath}`);
+    }
+    label = filePath;
+  } else {
+    text = source;
+    label = "--args";
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (err) {
+    throw new BridgeError(
+      "INVALID_ARGS",
+      `参数 JSON 解析失败（来源: ${label}）: ${err instanceof Error ? err.message : String(err)}`,
+      {
+        recoveryHint:
+          "Windows PowerShell 5.1 传给外部程序时会吞掉内联 JSON 的双引号，推荐改用 --args-file 或 --set key=value。",
+      },
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new BridgeError("INVALID_ARGS", `参数必须是 JSON 对象（来源: ${label}）。`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/** 为 --out / --summary 模式生成紧凑摘要：数组只报长度、对象按结构提取核心指标，写意图指纹必定保留。 */
+export function summarizeResultForContext(
+  res: Record<string, unknown>,
+  savedTo?: string,
+  bytes?: number,
+): Record<string, unknown> {
+  const summary: Record<string, unknown> = { ok: res.ok, savedTo, bytes };
+  const data = res.data;
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const shape: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+      if (
+        key === "slice" &&
+        value &&
+        typeof value === "object" &&
+        Array.isArray((value as Record<string, unknown>).parts)
+      ) {
+        const s = value as {
+          trackIndex?: number;
+          range?: unknown;
+          truncated?: boolean;
+          parts: Array<{ returnedNotes?: number }>;
+        };
+        const sliceSummary: Record<string, unknown> = {
+          trackIndex: s.trackIndex,
+          partsCount: s.parts.length,
+        };
+        if (s.range !== undefined) sliceSummary.range = s.range;
+        if (s.truncated !== undefined) sliceSummary.truncated = s.truncated;
+        if (s.parts.some((p) => typeof p.returnedNotes === "number")) {
+          sliceSummary.returnedNotes = s.parts.reduce(
+            (count, part) => count + (typeof part.returnedNotes === "number" ? part.returnedNotes : 0),
+            0,
+          );
+        }
+        shape[key] = sliceSummary;
+      } else if (key === "overview" && value && typeof value === "object") {
+        const { bpm, trackCount, totalNotes } = value as Record<string, unknown>;
+        shape[key] = { bpm, trackCount, totalNotes };
+      } else if (key === "diff" && value && typeof value === "object") {
+        const d = value as Record<string, unknown>;
+        const diffSummary: Record<string, unknown> = {
+          changed: d.changed,
+          summary: d.summary,
+        };
+        if (d.notesAdded !== undefined) diffSummary.notesAdded = d.notesAdded;
+        if (d.notesRemoved !== undefined) diffSummary.notesRemoved = d.notesRemoved;
+        if (d.notesModified !== undefined) diffSummary.notesModified = d.notesModified;
+        if (d.fieldChanges !== undefined) diffSummary.fieldChanges = d.fieldChanges;
+        if (d.nonTargetFieldChanges !== undefined) {
+          diffSummary.nonTargetFieldChanges = d.nonTargetFieldChanges;
+        }
+        shape[key] = diffSummary;
+      } else if (key === "report" && value && typeof value === "object") {
+        const r = value as Record<string, unknown>;
+        if (typeof r.passed === "boolean") {
+          shape[key] = {
+            passed: r.passed,
+            errorCount: r.errorCount,
+            warningCount: r.warningCount,
+            infoCount: r.infoCount,
+            totalNotesChecked: r.totalNotesChecked,
+            summaryByCategory: r.summaryByCategory,
+          };
+        } else if (typeof r.integratedLufs === "number" || typeof r.peakDbfs === "number") {
+          shape[key] = {
+            durationSec: r.durationSec,
+            integratedLufs: r.integratedLufs,
+            loudnessRangeLu: r.loudnessRangeLu,
+            peakDbfs: r.peakDbfs,
+            clippedSampleCount: r.clippedSampleCount,
+          };
+        } else {
+          shape[key] = `object(${Object.keys(r).length} keys)`;
+        }
+      } else if (Array.isArray(value)) {
+        shape[key] = `array(${value.length})`;
+      } else if (value && typeof value === "object") {
+        shape[key] = `object(${Object.keys(value).length} keys)`;
+      } else if (typeof value === "string" && value.length > 200) {
+        shape[key] = `string(${value.length})`;
+      } else {
+        shape[key] = value;
+      }
+    }
+    summary.data = shape;
+  }
+  if (res.warnings !== undefined) summary.warnings = res.warnings;
+  if (res.nextStepHint !== undefined) summary.nextStepHint = res.nextStepHint;
+  return summary;
+}
+
+// Resolve existing parent junctions, including when the output directory is new.
+async function canonicalPath(file: string): Promise<string> {
+  try {
+    return await fs.realpath(file);
+  } catch (err) {
+    const parent = path.dirname(file);
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || parent === file) throw err;
+    return path.join(await canonicalPath(parent), path.basename(file));
+  }
+}
+
+function isSameOrInsideDir(root: string, target: string): boolean {
+  const normRoot = process.platform === "win32" ? root.toLowerCase() : root;
+  const normTarget = process.platform === "win32" ? target.toLowerCase() : target;
+  const rel = path.relative(normRoot, normTarget);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+}
+
+async function prepareOutput(file: string, config: BridgeRuntime["config"]): Promise<string> {
+  if (path.extname(file).toLowerCase() !== ".json" || file.slice(path.parse(file).root.length).includes(":")) {
+    throw new BridgeError("INVALID_ARGS", "--out 仅支持新建 .json 文件。");
+  }
+  const target = await canonicalPath(file);
+  for (const root of [
+    config.stateDir,
+    config.snapshotsDir,
+    config.locksDir,
+    config.watchDir,
+    config.voicebankCachePath,
+  ]) {
+    if (isSameOrInsideDir(await canonicalPath(root), target)) {
+      throw new BridgeError("INVALID_ARGS", "--out 禁止写入 Bridge 状态目录或缓存。");
+    }
+  }
+  try {
+    await fs.lstat(file);
+    throw new BridgeError("INVALID_ARGS", `--out 文件已存在，请换用新文件: ${file}`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return target;
+}
+
+async function runAgentCliCommand(
+  runtime: BridgeRuntime,
+  tool: BridgeToolName,
+  rest: string[],
+  options: RunCliOptions,
+): Promise<CliExecutionResult> {
+  const cwd = options.cwd ?? process.cwd();
+  let pretty = runtime.config.prettyJson;
+
+  const fail = (err: unknown): CliExecutionResult => {
+    const failure = {
+      ok: false,
+      error:
+        err instanceof BridgeError
+          ? {
+              code: err.code,
+              message: err.message,
+              ...(err.recoveryHint ? { recoveryHint: err.recoveryHint } : {}),
+            }
+          : { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+    };
+    return { exitCode: 1, stdout: `${stringifyPayload(failure, pretty)}\n` };
+  };
+
+  let call: BridgeCall;
+  let flags: AgentCliFlags;
+  let outPath: string | undefined;
+  try {
+    flags = parseAgentCliFlags(rest);
+    pretty = pretty || flags.pretty;
+
+    const args: Record<string, unknown> = {};
+    for (const source of flags.argsSources) {
+      Object.assign(args, await loadArgsSource(source, options, cwd));
+    }
+    for (const [key, raw] of flags.sets) {
+      args[key] = parseSetValue(raw);
+    }
+    if (flags.project !== undefined) {
+      args.projectPath = path.resolve(cwd, flags.project);
+    }
+
+    if (flags.positionals.length > 1) {
+      throw new BridgeError(
+        "INVALID_ARGS",
+        `多余的位置参数: ${flags.positionals.slice(1).join(" ")}`,
+        { recoveryHint: "动作参数请使用 --args-file / --set / --project 传入。" },
+      );
+    }
+
+    call = { tool, args };
+    if (flags.positionals[0] !== undefined) call.action = flags.positionals[0];
+    if (flags.contextId !== undefined) call.contextId = flags.contextId;
+    if (flags.write) call.contextMode = "writeIntent";
+    if (flags.mustChange) call.expectedEffect = "mustChange";
+    if (flags.fields !== undefined) call.fields = flags.fields;
+    if ((flags.view === "list" && (tool !== "describe" || call.action)) ||
+        (flags.view === "brief" && (tool !== "describe" || !call.action)) ||
+        (flags.view && flags.out)) {
+      throw new BridgeError("INVALID_ARGS", "使用 describe --list、describe <action> --brief 或单独使用 --out。");
+    }
+    if (flags.out) outPath = await prepareOutput(path.resolve(cwd, flags.out), runtime.config);
+  } catch (err) {
+    return fail(err);
+  }
+
+  const res = (await dispatchBridgeCall(runtime, call)) as unknown as Record<string, unknown>;
+  const exitCode = res.ok === true ? 0 : 1;
+  if (flags.view && res.ok === true) {
+    const data = res.data as Record<string, unknown>;
+    let result = summarizeResultForContext(res);
+    if (flags.view === "list") result = { ok: true, data: data.tools };
+    if (flags.view === "brief") {
+      const { args, ...doc } = data.schema as Record<string, unknown>;
+      delete doc.notes;
+      result = { ok: true, data: { ...doc, args: Object.keys(args as object) } };
+    }
+    return { exitCode, stdout: stringifyPayload(result, pretty) + "\n" };
+  }
+  const fullText = stringifyPayload(res, pretty);
+
+  if (outPath && res.ok === true) {
+    try {
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(outPath, `${fullText}\n`, { encoding: "utf8", flag: "wx" });
+    } catch (err) {
+      // The action has completed. Keep its result so clients do not repeat mutations.
+      const warning = `操作已成功，请勿重复执行。结果文件写出失败: ${outPath} (${String(err)})`;
+      const fallback = { ...res, warnings: [...((res.warnings as string[]) ?? []), warning] };
+      return { exitCode, stdout: stringifyPayload(fallback, pretty) + "\n" };
+    }
+    const summary = summarizeResultForContext(res, outPath, Buffer.byteLength(fullText, "utf8"));
+    return { exitCode, stdout: `${stringifyPayload(summary, pretty)}\n` };
+  }
+
+  return { exitCode, stdout: `${fullText}\n` };
+}
+
 /**
  * 解析并执行轻量 CLI 子命令。
  * 若 argv 为空（默认无参启动 MCP stdio 服务），返回 null 交回调用方启动 MCP Server。
@@ -994,7 +1456,12 @@ export async function runCliCommand(
     return { exitCode: 0, stdout: `vocaloid6-agent-bridge v${CLI_VERSION}\n` };
   }
 
-  const runtime = options.runtime ?? new BridgeRuntime();
+  // CLI 每次调用都是独立进程：开启 writeIntent 指纹落盘，使 query --write 与 command --context 可跨进程衔接
+  const runtime = options.runtime ?? new BridgeRuntime({ persistContexts: true });
+
+  if (isBridgeToolName(first)) {
+    return runAgentCliCommand(runtime, first, argv.slice(1), options);
+  }
 
   if (first === "--doctor" || first === "doctor" || argv.includes("--doctor")) {
     const rest = argv.filter((a) => a !== "--doctor" && a !== "doctor");

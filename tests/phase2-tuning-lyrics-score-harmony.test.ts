@@ -1,10 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import JSZip from "jszip";
 import { afterEach, describe, expect, it } from "vitest";
-import { prepareLyricsUnified } from "../src/lyrics/align.js";
-import { splitEnglishWordToSyllables } from "../src/lyrics/english.js";
 import { BridgeRuntime } from "../src/runtime.js";
 import { handleCommand } from "../src/tools/command.js";
 import { handleQuery } from "../src/tools/query.js";
@@ -87,64 +84,7 @@ function buildSyntheticMidiBuffer(): Buffer {
   return Buffer.concat([chunk("MThd", header), chunk("MTrk", tr0), chunk("MTrk", tr1)]);
 }
 
-function buildSyntheticMusicXml(): string {
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<score-partwise version="3.1">
-  <work><work-title>Sky Song</work-title></work>
-  <part-list>
-    <score-part id="P1"><part-name>Vocal Lead</part-name></score-part>
-  </part-list>
-  <part id="P1">
-    <measure number="1">
-      <attributes>
-        <divisions>2</divisions>
-        <time><beats>4</beats><beat-type>4</beat-type></time>
-      </attributes>
-      <direction><sound tempo="128"/></direction>
-      <note>
-        <pitch><step>C</step><octave>4</octave></pitch>
-        <duration>2</duration>
-        <tie type="start"/>
-        <lyric><text>hel</text></lyric>
-      </note>
-      <note>
-        <pitch><step>C</step><octave>4</octave></pitch>
-        <duration>2</duration>
-        <tie type="stop"/>
-      </note>
-      <note>
-        <pitch><step>E</step><octave>4</octave></pitch>
-        <duration>4</duration>
-        <lyric><text>lo</text></lyric>
-      </note>
-    </measure>
-  </part>
-</score-partwise>`;
-}
-
-function buildSyntheticVsqx(): string {
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<vsq4 xmlns="http://www.yamaha.co.jp/vocaloid/schema/vsq4/">
-  <masterTrack>
-    <seqName><![CDATA[LegacyVsqx]]></seqName>
-    <resolution>480</resolution>
-    <timeSig><m>0</m><nu>4</nu><de>4</de></timeSig>
-    <tempo><t>0</t><v>13200</v></tempo>
-  </masterTrack>
-  <vsTrack>
-    <tNo>0</tNo>
-    <name><![CDATA[MikuLead]]></name>
-    <vsPart>
-      <t>1920</t>
-      <playTime>3840</playTime>
-      <note><t>0</t><dur>480</dur><n>64</n><v>70</v><y><![CDATA[さ]]></y><p><![CDATA[s a]]></p></note>
-      <note><t>480</t><dur>480</dur><n>67</n><v>72</v><y><![CDATA[く]]></y><p><![CDATA[k M]]></p></note>
-    </vsPart>
-  </vsTrack>
-</vsq4>`;
-}
-
-describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导入与和声轨", () => {
+describe("Phase 2: AI 表现力调教、区间曲线、简洁 set_lyrics 与 MIDI 曲谱导入", () => {
   it("曲线查询与区间变换 (ramp / offset / smooth / clear) 绝不误伤区间外原有手调点", async () => {
     const { vprPath, runtime } = await makeTempEnv();
 
@@ -244,7 +184,7 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
     expect(middle.length).toBeLessThanOrEqual(2);
   });
 
-  it("tune_ai_expression 正确应用自然抒情预设、仅对长音加尾颤并钳位 aiExpDelta", async () => {
+  it("tune_ai_expression 正确应用显式 aiExpSet、仅对长音加尾颤、钳位 aiExpDelta 并支持 neutral 归零", async () => {
     const { vprPath, runtime } = await makeTempEnv();
 
     const q = await handleQuery(runtime, {
@@ -261,8 +201,10 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
       args: {
         projectPath: vprPath,
         trackIndex: 0,
-        preset: "natural_ballad",
+        aiExpSet: { amplitudeWhole: 0.46, amplitudeStart: 0.44 },
         aiExpDelta: { pitchFine: 0.9 }, // 0.5 + 0.9 -> 钳位为 1.0
+        longNoteVibratoFollowingDepth: 0.65,
+        longNoteMinDurationTicks: 720,
       },
     });
     expect(res.ok).toBe(true);
@@ -271,38 +213,31 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
     const part = loaded.sequence.tracks[0]!.parts[0] as VprVocalPart;
     // note 0 (dur=480 < 720) 不应触发长音尾颤 0.65，保持 0.5
     expect(part.notes?.[0]?.aiExp?.vibratoFollowingDepth).toBe(0.5);
+    expect(part.notes?.[0]?.aiExp?.amplitudeWhole).toBe(0.46);
     expect(part.notes?.[0]?.aiExp?.pitchFine).toBe(1);
     // note 2 (dur=960 >= 720) 触发长音尾颤 0.65
     expect(part.notes?.[2]?.aiExp?.vibratoFollowingDepth).toBe(0.65);
-    const vc = part.midiEffects?.find((e) => e.id === "VoiceColor");
-    expect(vc?.isBypassed).toBe(false);
-    expect(vc?.parameters.find((p) => p.name === "S5Air")?.value).toBe(18);
+
+    // 验证 neutral 机械归零
+    const qReset = await handleQuery(runtime, {
+      action: "track_notes",
+      contextMode: "writeIntent",
+      args: { projectPath: vprPath, trackIndex: 0 },
+    });
+    expect(qReset.ok).toBe(true);
+    if (!qReset.ok) return;
+    await handleCommand(runtime, {
+      action: "tune_ai_expression",
+      contextId: String(qReset.data.contextId),
+      args: { projectPath: vprPath, trackIndex: 0, preset: "neutral" },
+    });
+    const afterReset = await readVprArchive(vprPath);
+    const pReset = afterReset.sequence.tracks[0]!.parts[0] as VprVocalPart;
+    expect(pReset.notes?.[0]?.aiExp?.pitchFine).toBe(0.5);
+    expect(pReset.notes?.[2]?.aiExp?.vibratoFollowingDepth).toBe(0.5);
   });
 
-  it("英语多音节拆分与日文精细锁定对齐（含花腔 extend_tail）", async () => {
-    expect(splitEnglishWordToSyllables("hello")).toEqual(["hel", "lo"]);
-    expect(splitEnglishWordToSyllables("beautiful")).toEqual(["beau", "ti", "ful"]);
-    expect(splitEnglishWordToSyllables("forever")).toEqual(["for", "ev", "er"]);
-    expect(splitEnglishWordToSyllables("vo-co-der")).toEqual(["vo", "co", "der"]);
-
-    const en = prepareLyricsUnified("hello beautiful world -", { lang: "en" });
-    expect(en.detectedLang).toBe("en");
-    expect(en.units.map((u) => u.lyric)).toEqual(["hel", "lo", "beau", "ti", "ful", "world", "-"]);
-    // 普通英文音节由 G2PA 自动计算；英文延音 '-' 须显式锁定 phoneme='-' 防退化为 'u:'
-    expect(en.units.slice(0, 6).every((u) => u.langID === 1 && u.phoneme === "a" && !u.isProtected)).toBe(true);
-    expect(en.units[6]).toMatchObject({ lyric: "-", phoneme: "-", isProtected: true, langID: 1 });
-
-    const ja = prepareLyricsUnified("しん", {
-      lang: "ja",
-      lockNPhoneme: true,
-      phonemeOverridesByIndex: { 0: "S i" },
-    });
-    expect(ja.units[0]?.phoneme).toBe("S i");
-    expect(ja.units[0]?.isProtected).toBe(true);
-    expect(ja.units[1]?.phoneme).toBe("N\\");
-    expect(ja.units[1]?.isProtected).toBe(true);
-
-    // 验证 set_lyrics melismaMode=extend_tail：2 拍英文词填进 3 颗音符，第 3 颗自动补 '-'
+  it("简洁 set_lyrics 接受 Agent 切分好的逐音符歌词，自动锁定非日语 '-' 与同步 AI 轨 langIDs", async () => {
     const { vprPath, runtime } = await makeTempEnv();
     const q = await handleQuery(runtime, {
       action: "track_notes",
@@ -318,37 +253,29 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
       args: {
         projectPath: vprPath,
         trackIndex: 0,
-        text: "hello",
-        lang: "en",
-        melismaMode: "extend_tail",
+        lyrics: ["hel", { lyric: "lo", phoneme: "l @U", langID: 1 }],
+        defaultLangID: 1,
+        extendTailWithDash: true,
       },
     });
     const loaded = await readVprArchive(vprPath);
-    const notes = (loaded.sequence.tracks[0]!.parts[0] as VprVocalPart).notes!;
+    const part = loaded.sequence.tracks[0]!.parts[0] as VprVocalPart;
+    const notes = part.notes!;
     expect(notes.map((n) => n.lyric)).toEqual(["hel", "lo", "-"]);
     expect(notes.every((n) => n.langID === 1)).toBe(true);
+    expect(notes[0]).toMatchObject({ phoneme: "a", isProtected: false });
+    expect(notes[1]).toMatchObject({ phoneme: "l @U", isProtected: true });
+    // 英文尾延音 '-' 必须锁定 phoneme='-' 防退化为 'u:'
+    expect(notes[2]).toMatchObject({ lyric: "-", phoneme: "-", isProtected: true });
+    expect(part.aiVoice?.langIDs.map((l) => l.langID)).toContain(1);
   });
 
-  it("MIDI / MusicXML (.xml & .mxl) / VSQX 体检预览 + 单声部安全导入（不静默篡改原工程曲速）", async () => {
+  it("MIDI 曲谱体检预览 + 单声部安全导入（不静默篡改原工程曲速，拒绝已移除冷门格式）", async () => {
     const { dir, vprPath, runtime } = await makeTempEnv();
     const midiPath = path.join(dir, "melody.mid");
-    const mxmlPath = path.join(dir, "sky.musicxml");
-    const mxlPath = path.join(dir, "sky.mxl");
-    const vsqxPath = path.join(dir, "legacy.vsqx");
-
     await fs.writeFile(midiPath, buildSyntheticMidiBuffer());
-    const xmlStr = buildSyntheticMusicXml();
-    await fs.writeFile(mxmlPath, xmlStr, "utf8");
-    const mxlZip = new JSZip();
-    mxlZip.file(
-      "META-INF/container.xml",
-      `<container><rootfiles><rootfile full-path="score.xml"/></rootfiles></container>`,
-    );
-    mxlZip.file("score.xml", xmlStr);
-    await fs.writeFile(mxlPath, await mxlZip.generateAsync({ type: "nodebuffer" }));
-    await fs.writeFile(vsqxPath, buildSyntheticVsqx(), "utf8");
 
-    // 1. 只读体检三类曲谱
+    // 1. 只读体检 MIDI
     const inspMidi = await handleQuery(runtime, { action: "inspect_score", args: { scorePath: midiPath } });
     expect(inspMidi.ok).toBe(true);
     if (!inspMidi.ok) return;
@@ -356,22 +283,6 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
     expect(midiRep.bpm).toBeCloseTo(138, 0);
     expect(midiRep.tracks[0]?.isPolyphonic).toBe(true);
     expect(midiRep.tracks[0]?.noteCount).toBe(3);
-
-    const inspMxl = await handleQuery(runtime, { action: "inspect_score", args: { scorePath: mxlPath } });
-    expect(inspMxl.ok).toBe(true);
-    if (!inspMxl.ok) return;
-    const mxlRep = inspMxl.data.report as { bpm: number; tracks: Array<{ noteCount: number; lyricCount: number }> };
-    expect(mxlRep.bpm).toBe(128);
-    // tie 延音已合并：3 个 XML note 合并为 2 个实际发声音符
-    expect(mxlRep.tracks[0]?.noteCount).toBe(2);
-    expect(mxlRep.tracks[0]?.lyricCount).toBe(2);
-
-    const inspVsqx = await handleQuery(runtime, { action: "inspect_score", args: { scorePath: vsqxPath } });
-    expect(inspVsqx.ok).toBe(true);
-    if (!inspVsqx.ok) return;
-    const vsqxRep = inspVsqx.data.report as { bpm: number; tracks: Array<{ noteCount: number }> };
-    expect(vsqxRep.bpm).toBe(132);
-    expect(vsqxRep.tracks[0]?.noteCount).toBe(2);
 
     // 2. 将带复音和弦的 MIDI 导入既有 work.vpr（原曲速 120 BPM，不传 applyTempo）
     const q = await handleQuery(runtime, {
@@ -405,42 +316,5 @@ describe("Phase 2: AI 表现力调教、区间曲线、英语对齐、曲谱导�
       { pos: 0, dur: 480, pitch: 64 },
       { pos: 480, dur: 480, pitch: 67 },
     ]);
-  });
-
-  it("generate_harmony 基于主唱轨生成自然调内三度和声 AI 轨并支持切换副声库", async () => {
-    const { vprPath, runtime } = await makeTempEnv();
-    const q = await handleQuery(runtime, {
-      action: "project_overview",
-      contextMode: "writeIntent",
-      args: { projectPath: vprPath },
-    });
-    expect(q.ok).toBe(true);
-    if (!q.ok) return;
-
-    const res = await handleCommand(runtime, {
-      action: "generate_harmony",
-      contextId: String(q.data.contextId),
-      args: {
-        projectPath: vprPath,
-        sourceTrackIndex: 0,
-        key: "G",
-        scale: "major",
-        interval: "third_above",
-        voice: "BLKEA452HDSKXLD7",
-        trackName: "AI_Harmony_3rd",
-      },
-    });
-    expect(res.ok).toBe(true);
-
-    const loaded = await readVprArchive(vprPath);
-    expect(loaded.sequence.tracks.length).toBe(4);
-    const harmTrack = loaded.sequence.tracks[3]!;
-    expect(harmTrack.type).toBe(2);
-    expect(harmTrack.name).toBe("AI_Harmony_3rd");
-    const harmPart = harmTrack.parts[0] as VprVocalPart;
-    expect(harmPart.aiVoice?.compID).toBe("BLKEA452HDSKXLD7");
-    // 原主唱音高: E4(64), F#4(66), G4(67) -> G 大调上行三度: G4(67), A4(69), B4(71)
-    expect(harmPart.notes?.map((n) => n.number)).toEqual([67, 69, 71]);
-    expect(harmPart.notes?.map((n) => n.lyric)).toEqual(["さ", "く", "ら"]);
   });
 });

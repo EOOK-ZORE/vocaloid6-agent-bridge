@@ -1,4 +1,3 @@
-import { prepareLyricsUnified, type LyricLangMode } from "../lyrics/align.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import { inspectScoreFile } from "../score/index.js";
 import { queryPartCurve } from "../tuning/curves.js";
@@ -46,65 +45,6 @@ export async function handleQuery(
   const action = params.action;
   const args = params.args ?? {};
   const mode: ContextMode = params.contextMode ?? "readOnly";
-
-  if (action === "prepare_lyrics") {
-    const text = typeof args.text === "string" ? args.text : "";
-    if (!text.trim()) {
-      throw new BridgeError("INVALID_ARGS", "prepare_lyrics 需要非空的 text 参数。");
-    }
-    const prepOpts: Parameters<typeof prepareLyricsUnified>[1] = {};
-    if (
-      args.lang === "ja" ||
-      args.lang === "en" ||
-      args.lang === "zh" ||
-      args.lang === "mixed" ||
-      args.lang === "auto"
-    ) {
-      prepOpts.lang = args.lang as LyricLangMode;
-    }
-    if (args.readings && typeof args.readings === "object") {
-      prepOpts.readings = args.readings as Record<string, string>;
-    }
-    if (args.customSyllables && typeof args.customSyllables === "object") {
-      prepOpts.customSyllables = args.customSyllables as Record<string, string[]>;
-    }
-    if (args.customPinyin && typeof args.customPinyin === "object") {
-      prepOpts.customPinyin = args.customPinyin as Record<string, string>;
-    }
-    if (args.explicitPhonemes && typeof args.explicitPhonemes === "object") {
-      prepOpts.explicitPhonemes = args.explicitPhonemes as Record<string, string>;
-    }
-    if (args.phonemeOverridesByIndex && typeof args.phonemeOverridesByIndex === "object") {
-      const byIdx: Record<number, string> = {};
-      for (const [k, v] of Object.entries(args.phonemeOverridesByIndex as Record<string, unknown>)) {
-        const idx = Number.parseInt(k, 10);
-        if (Number.isInteger(idx) && typeof v === "string") byIdx[idx] = v;
-      }
-      prepOpts.phonemeOverridesByIndex = byIdx;
-    }
-    if (args.sokuonPolicy === "skip" || args.sokuonPolicy === "keep" || args.sokuonPolicy === "sil_note") {
-      prepOpts.sokuonPolicy = args.sokuonPolicy;
-    }
-    if (typeof args.lockNPhoneme === "boolean") {
-      prepOpts.lockNPhoneme = args.lockNPhoneme;
-    }
-
-    const result = prepareLyricsUnified(text, prepOpts);
-    return okResult(
-      projectTopLevelFields(
-        {
-          action,
-          detectedLang: result.detectedLang,
-          langIDsUsed: result.langIDsUsed,
-          unitCount: result.units.length,
-          unconvertedKanji: result.unconvertedKanji,
-          units: result.units,
-        },
-        params.fields,
-      ),
-      { warnings: result.warnings },
-    );
-  }
 
   if (action === "inspect_score") {
     const scorePath = typeof args.scorePath === "string" ? args.scorePath.trim() : "";
@@ -189,6 +129,7 @@ export async function handleQuery(
       includeMidiEffects?: boolean;
       includeControllers?: boolean;
       dense?: boolean;
+      noteFields?: string[];
       maxNotes?: number;
     } = {
       trackIndex: args.trackIndex,
@@ -200,6 +141,9 @@ export async function handleQuery(
     if (typeof args.includeMidiEffects === "boolean") sliceOpts.includeMidiEffects = args.includeMidiEffects;
     if (typeof args.includeControllers === "boolean") sliceOpts.includeControllers = args.includeControllers;
     if (typeof args.dense === "boolean") sliceOpts.dense = args.dense;
+    if (Array.isArray(args.noteFields)) {
+      sliceOpts.noteFields = args.noteFields.filter((f): f is string => typeof f === "string");
+    }
     if (typeof args.maxNotes === "number") sliceOpts.maxNotes = args.maxNotes;
 
     const slice = queryTrackSlice(archive.sequence, sliceOpts);
@@ -305,7 +249,6 @@ export async function handleQuery(
         "track_notes",
         "query_curve",
         "list_snapshots",
-        "prepare_lyrics",
         "inspect_score",
       ],
     },

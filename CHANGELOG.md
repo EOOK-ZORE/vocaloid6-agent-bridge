@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Server-side diff verification, note field projection, and conditional tuning**:
+  - `computeSequenceDiff` now reports project-wide `fieldChanges`, changed-only `byPart` breakdowns, `trackLevelChanges`, and optional `nonTargetFieldChanges` (via `expectedChangedFields`) so callers can verify zero unintended edits without re-reading full note lists.
+  - `track_notes` supports `noteFields` (including dotted `aiExp.<key>` paths while always preserving `noteIndex`).
+  - `tune_ai_expression` supports `where` filtering (`minDuration`/`maxDuration`, `minPitch`/`maxPitch`, `lyricIn`/`lyricNotIn`/`lyricPattern`, `langID`, `isProtected`, `isAiVibratoEnabled`, and `aiExp` range predicates) with zero impact on unmatched notes; both `tune_ai_expression` and `batch` support `dryRun: true` in-memory preview without writing disk, creating snapshots, or consuming `contextId`.
+- **Centralized metadata locks & stale-lock recovery**: Project write locks now live in `stateDir/locks/proj_<hash>.lock` (keeping user project folders clean), store `pid`/`startedAt`/`host`/`projectPath`/`action` metadata, never steal live locks by age, and safely auto-reclaim confirmed-dead local PIDs via atomic rename-then-unlink. `doctor` now inspects locks and supports `--clean-locks`.
+- On-demand Skill reference (`references/workflows.md`), global CLI-first `SKILL.md`, CLI discovery via `describe --list` and `describe <action> --brief`, and expanded `--summary` views (`slice`, `diff`, `preflight`, `wav_basic`, `score_audio_align`).
+- **Agent CLI (`src/cli.ts`, `src/tools/dispatch.ts`)**: New `status` / `describe` / `query` / `command` / `review` / `editor` subcommands alongside human shortcuts (`doctor` / `preflight` / `inspect` / `open`), sharing the same guarded dispatcher as MCP. Supports `--args-file`, `--args @file`, `--args -` (stdin), inline JSON, `--set key=value`, `--project`, `--context`, `--write`, `--must-change`, `--fields`, and safe `--out <file>` creation outside bridge state (deferred directory creation, Windows case-insensitive boundary checks, and post-commit warning fallback).
+- **Cross-process write contexts (`src/guard/context.ts`)**: `ContextGuard` persists `writeIntent` tokens to `stateDir/contexts.json` (atomic tmp+rename with Windows transient-error retry and `.tmp` cleanup, 12h TTL via `V6MCP_CONTEXT_TTL_MINUTES`). Enabled automatically for the CLI, opt-in for MCP via `V6MCP_PERSIST_CONTEXTS=1`.
+- **Lite MCP profile (`src/server.ts`)**: `--lite` or `V6MCP_TOOL_PROFILE=lite` registers a single `v6` tool (`tool` enum + `action` + `args`), shrinking the always-on `tools/list` payload by ~74% for MCP-only chat clients.
+
+### Changed
+- **Default state directory**: Moved default `stateDir` from `./.v6-bridge` to a stable user-level directory (`%LOCALAPPDATA%\vocaloid6-agent-bridge` on Windows, `~/.v6-bridge` elsewhere; override with `V6MCP_STATE_DIR`) so global CLI / Skill invocations share voicebank cache, snapshots, locks, and contexts across project folders.
+- **Streaming SHA-256 & reduced large-VPR I/O**: `computeFileSha256` now streams via `fs.createReadStream`, and guarded mutations verify token metadata before reading the archive once and reusing `archive.sha256` for initial optimistic lock checks (while keeping streaming re-verification in `beforeReplace`).
+- MCP and CLI responses are now compact JSON by default (~30% fewer characters); set `V6MCP_PRETTY_JSON=1` or pass `--pretty` for indented output.
+- CLI flags `--full` / `--lite` are now only consumed when starting the MCP stdio server and are no longer silently stripped from CLI subcommands.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added (v1.1 P0 — Complete Cover & Multi-Part Production Loop)

@@ -1,5 +1,10 @@
 import crypto from "node:crypto";
-import { BridgeError, type EditDiffSummary } from "../types/protocol.js";
+import {
+  BridgeError,
+  type EditDiffSummary,
+  type PartDiffBreakdown,
+  type TrackDiffBreakdown,
+} from "../types/protocol.js";
 import type {
   VprNote,
   VprSequence,
@@ -7,6 +12,7 @@ import type {
   VprVocalPart,
 } from "../types/vpr.js";
 import {
+  AI_EXP_KEYS,
   barToTick,
   LANG_ID_LABELS,
   midiToNoteName,
@@ -250,6 +256,27 @@ export function summarizeSequence(sequence: VprSequence): ProjectSummary {
   };
 }
 
+export const NOTE_BASE_FIELDS = [
+  "noteIndex",
+  "pos",
+  "absPos",
+  "bar",
+  "duration",
+  "number",
+  "noteName",
+  "velocity",
+  "lyric",
+  "phoneme",
+  "langID",
+  "lang",
+  "isProtected",
+  "isAiVibratoEnabled",
+  "aiExp",
+] as const;
+
+const NOTE_BASE_FIELD_SET = new Set<string>(NOTE_BASE_FIELDS);
+const AI_EXP_KEY_SET = new Set<string>(AI_EXP_KEYS);
+
 export interface SliceQueryOptions {
   trackIndex: number;
   partIndex?: number;
@@ -259,13 +286,80 @@ export interface SliceQueryOptions {
   includeMidiEffects?: boolean;
   includeControllers?: boolean;
   dense?: boolean;
+  noteFields?: string[];
   maxNotes?: number;
+}
+
+type AiExpFieldKey = (typeof AI_EXP_KEYS)[number];
+
+interface NormalizedNoteFieldPlan {
+  requested: string[];
+  baseFields: Set<string>;
+  includeAllAiExp: boolean;
+  aiExpKeys: AiExpFieldKey[];
+}
+
+function parseNoteFieldPlan(noteFields: string[] | undefined): NormalizedNoteFieldPlan | null {
+  if (!noteFields || noteFields.length === 0) return null;
+  const baseFields = new Set<string>(["noteIndex"]);
+  const aiExpKeySet = new Set<AiExpFieldKey>();
+  let includeAllAiExp = false;
+  const normalizedOrder: string[] = ["noteIndex"];
+
+  for (const raw of noteFields) {
+    const field = typeof raw === "string" ? raw.trim() : "";
+    if (!field) continue;
+    if (field === "aiExp") {
+      includeAllAiExp = true;
+      baseFields.add("aiExp");
+      if (!normalizedOrder.includes("aiExp")) normalizedOrder.push("aiExp");
+      continue;
+    }
+    if (field.startsWith("aiExp.")) {
+      const sub = field.slice("aiExp.".length);
+      if (!AI_EXP_KEY_SET.has(sub)) {
+        throw new BridgeError("INVALID_ARGS", `未知 aiExp 子字段: ${field}`, {
+          details: { availableAiExpFields: AI_EXP_KEYS.map((k) => `aiExp.${k}`) },
+        });
+      }
+      aiExpKeySet.add(sub as AiExpFieldKey);
+      if (!normalizedOrder.includes(field)) normalizedOrder.push(field);
+      continue;
+    }
+    if (!NOTE_BASE_FIELD_SET.has(field)) {
+      throw new BridgeError("INVALID_ARGS", `未知 noteFields 字段: ${field}`, {
+        details: {
+          availableNoteFields: [
+            ...NOTE_BASE_FIELDS,
+            ...AI_EXP_KEYS.map((k) => `aiExp.${k}`),
+          ],
+        },
+      });
+    }
+    baseFields.add(field);
+    if (!normalizedOrder.includes(field)) normalizedOrder.push(field);
+  }
+
+  return {
+    requested: normalizedOrder,
+    baseFields,
+    includeAllAiExp,
+    aiExpKeys: Array.from(aiExpKeySet),
+  };
 }
 
 /**
  * 有界切片查询：读取指定轨道/Part/小节区间内的音符与可选参数，防爆上下文。
  */
 export function queryTrackSlice(sequence: VprSequence, opts: SliceQueryOptions): Record<string, unknown> {
+  if (opts.dense && opts.noteFields && opts.noteFields.length > 0) {
+    throw new BridgeError(
+      "INVALID_ARGS",
+      "dense=true 与 noteFields 不能同时使用；请二选一。",
+    );
+  }
+  const fieldPlan = parseNoteFieldPlan(opts.noteFields);
+
   const track = sequence.tracks[opts.trackIndex];
   if (!track) {
     throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${opts.trackIndex}`, {
@@ -348,7 +442,7 @@ export function queryTrackSlice(sequence: VprSequence, opts: SliceQueryOptions):
           tickToBar(absPos, timeSigs),
         ])
       : matched.map(({ noteIndex, note, absPos }) => {
-          const item: Record<string, unknown> = {
+          const fullItem: Record<string, unknown> = {
             noteIndex,
             pos: note.pos,
             absPos,
@@ -364,12 +458,35 @@ export function queryTrackSlice(sequence: VprSequence, opts: SliceQueryOptions):
             isProtected: note.isProtected,
           };
           if (note.isAiVibratoEnabled !== undefined) {
-            item.isAiVibratoEnabled = note.isAiVibratoEnabled;
+            fullItem.isAiVibratoEnabled = note.isAiVibratoEnabled;
           }
-          if (opts.includeAiExp && note.aiExp) {
-            item.aiExp = note.aiExp;
+          if (!fieldPlan) {
+            if (opts.includeAiExp && note.aiExp) {
+              fullItem.aiExp = note.aiExp;
+            }
+            return fullItem;
           }
-          return item;
+
+          const projected: Record<string, unknown> = { noteIndex };
+          for (const key of fieldPlan.baseFields) {
+            if (key === "noteIndex" || key === "aiExp") continue;
+            if (key in fullItem) {
+              projected[key] = fullItem[key];
+            }
+          }
+          if (fieldPlan.includeAllAiExp && note.aiExp) {
+            projected.aiExp = note.aiExp;
+          } else if (fieldPlan.aiExpKeys.length > 0 && note.aiExp) {
+            const subAiExp: Record<string, number> = {};
+            for (const subKey of fieldPlan.aiExpKeys) {
+              const v = note.aiExp[subKey];
+              if (typeof v === "number") {
+                subAiExp[subKey] = v;
+              }
+            }
+            projected.aiExp = subAiExp;
+          }
+          return projected;
         });
 
     const outPart: Record<string, unknown> = {
@@ -386,6 +503,10 @@ export function queryTrackSlice(sequence: VprSequence, opts: SliceQueryOptions):
       returnedNotes: notesOut.length,
       notes: notesOut,
     };
+
+    if (fieldPlan) {
+      outPart.noteFields = fieldPlan.requested;
+    }
 
     if (opts.dense) {
       outPart.denseColumns = [
@@ -434,55 +555,93 @@ export function computeSliceDigest(payload: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
 }
 
-/**
- * 计算两次工程状态的结构化 Diff 摘要。
- */
-export function computeSequenceDiff(
-  before: VprSequence,
-  after: VprSequence,
-  beforeSha256: string,
-  afterSha256: string,
-): EditDiffSummary {
-  const flattenNotes = (seq: VprSequence): Map<string, string> => {
-    const map = new Map<string, string>();
-    seq.tracks.forEach((track, ti) => {
-      if (track.type === TRACK_TYPE.AUDIO) return;
-      track.parts.forEach((rawPart, pi) => {
-        const part = rawPart as VprVocalPart;
-        (part.notes ?? []).forEach((note, ni) => {
-          const key = `${ti}:${pi}:${note.pos}:${ni}`;
-          map.set(
-            key,
-            JSON.stringify({
-              duration: note.duration,
-              number: note.number,
-              lyric: note.lyric,
-              phoneme: note.phoneme,
-              langID: note.langID,
-              isProtected: note.isProtected,
-              aiExp: note.aiExp,
-              velocity: note.velocity,
-            }),
-          );
-        });
-      });
-    });
+const NOTE_SCALAR_DIFF_KEYS = [
+  "pos",
+  "duration",
+  "number",
+  "velocity",
+  "lyric",
+  "phoneme",
+  "langID",
+  "isProtected",
+  "isAiVibratoEnabled",
+] as const;
+
+function incrementCount(map: Record<string, number>, key: string, delta = 1): void {
+  map[key] = (map[key] ?? 0) + delta;
+}
+
+function diffTwoNotes(before: VprNote, after: VprNote): string[] {
+  const changedFields: string[] = [];
+  for (const key of NOTE_SCALAR_DIFF_KEYS) {
+    if (before[key] !== after[key]) {
+      changedFields.push(key);
+    }
+  }
+  const bAi = before.aiExp;
+  const aAi = after.aiExp;
+  if (bAi !== aAi) {
+    for (const k of AI_EXP_KEYS) {
+      if (bAi?.[k] !== aAi?.[k]) {
+        changedFields.push(`aiExp.${k}`);
+      }
+    }
+  }
+  return changedFields;
+}
+
+function comparePartNotes(
+  beforeNotes: VprNote[],
+  afterNotes: VprNote[],
+): {
+  notesAdded: number;
+  notesRemoved: number;
+  notesModified: number;
+  fieldChanges: Record<string, number>;
+} {
+  const fieldChanges: Record<string, number> = {};
+
+  // 常见原地精修场景（长度一致且起始位置未增删）：直接按索引精确比对每个字段（可捕捉 pos 移动）
+  if (beforeNotes.length === afterNotes.length) {
+    let notesModified = 0;
+    for (let i = 0; i < beforeNotes.length; i++) {
+      const fields = diffTwoNotes(beforeNotes[i]!, afterNotes[i]!);
+      if (fields.length > 0) {
+        notesModified++;
+        for (const f of fields) incrementCount(fieldChanges, f);
+      }
+    }
+    return { notesAdded: 0, notesRemoved: 0, notesModified, fieldChanges };
+  }
+
+  // 音符数量发生变化时按 (pos, 同位置序号) 分桶对齐
+  const bucketize = (notes: VprNote[]): Map<string, VprNote> => {
+    const posCounts = new Map<number, number>();
+    const map = new Map<string, VprNote>();
+    for (const note of notes) {
+      const occ = posCounts.get(note.pos) ?? 0;
+      posCounts.set(note.pos, occ + 1);
+      map.set(`${note.pos}#${occ}`, note);
+    }
     return map;
   };
 
-  const bMap = flattenNotes(before);
-  const aMap = flattenNotes(after);
-
+  const bMap = bucketize(beforeNotes);
+  const aMap = bucketize(afterNotes);
   let notesAdded = 0;
   let notesRemoved = 0;
   let notesModified = 0;
 
-  for (const [key, val] of aMap.entries()) {
-    const prev = bMap.get(key);
-    if (prev === undefined) {
+  for (const [key, aNote] of aMap.entries()) {
+    const bNote = bMap.get(key);
+    if (!bNote) {
       notesAdded++;
-    } else if (prev !== val) {
-      notesModified++;
+    } else {
+      const fields = diffTwoNotes(bNote, aNote);
+      if (fields.length > 0) {
+        notesModified++;
+        for (const f of fields) incrementCount(fieldChanges, f);
+      }
     }
   }
   for (const key of bMap.keys()) {
@@ -490,13 +649,139 @@ export function computeSequenceDiff(
       notesRemoved++;
     }
   }
+  return { notesAdded, notesRemoved, notesModified, fieldChanges };
+}
+
+function detectPartLevelChanges(beforePart: VprVocalPart | undefined, afterPart: VprVocalPart | undefined): string[] {
+  if (!beforePart && afterPart) return ["partAdded"];
+  if (beforePart && !afterPart) return ["partRemoved"];
+  if (!beforePart || !afterPart) return [];
+  const changes: string[] = [];
+  if (beforePart.name !== afterPart.name) changes.push("part.name");
+  if (beforePart.pos !== afterPart.pos) changes.push("part.pos");
+  if (beforePart.duration !== afterPart.duration) changes.push("part.duration");
+  if (beforePart.styleName !== afterPart.styleName) changes.push("part.styleName");
+  if (beforePart.stylePresetID !== afterPart.stylePresetID) changes.push("part.stylePresetID");
+  if (JSON.stringify(beforePart.voice) !== JSON.stringify(afterPart.voice)) changes.push("part.voice");
+  if (JSON.stringify(beforePart.aiVoice) !== JSON.stringify(afterPart.aiVoice)) changes.push("part.aiVoice");
+  if (JSON.stringify(beforePart.midiEffects) !== JSON.stringify(afterPart.midiEffects)) {
+    changes.push("part.midiEffects");
+  }
+  if (JSON.stringify(beforePart.controllers) !== JSON.stringify(afterPart.controllers)) {
+    changes.push("part.controllers");
+  }
+  return changes;
+}
+
+function isExpectedField(field: string, expectedFields: string[]): boolean {
+  for (const exp of expectedFields) {
+    if (field === exp) return true;
+    if (field.startsWith(`${exp}.`)) return true;
+  }
+  return false;
+}
+
+export interface ComputeDiffOptions {
+  /** 可选：预期允许改动的字段名或前缀（如 ["aiExp.amplitudeStart", "aiExp.vibratoFollowingDepth"]），用于检出非目标改动 */
+  expectedFields?: string[];
+}
+
+/**
+ * 计算两次工程状态的结构化 Diff 摘要（含按轨、按 Part 与按字段变化统计及非目标字段核对）。
+ */
+export function computeSequenceDiff(
+  before: VprSequence,
+  after: VprSequence,
+  beforeSha256: string,
+  afterSha256: string,
+  options?: ComputeDiffOptions,
+): EditDiffSummary {
+  let notesAdded = 0;
+  let notesRemoved = 0;
+  let notesModified = 0;
+  const fieldChanges: Record<string, number> = {};
+  const byPart: PartDiffBreakdown[] = [];
+  const trackLevelChanges: TrackDiffBreakdown[] = [];
+
+  const maxTracks = Math.max(before.tracks.length, after.tracks.length);
+  for (let ti = 0; ti < maxTracks; ti++) {
+    const bTrack = before.tracks[ti];
+    const aTrack = after.tracks[ti];
+
+    const tChanges: string[] = [];
+    if (!bTrack && aTrack) {
+      tChanges.push("trackAdded");
+    } else if (bTrack && !aTrack) {
+      tChanges.push("trackRemoved");
+    } else if (bTrack && aTrack) {
+      if (bTrack.name !== aTrack.name) tChanges.push("track.name");
+      if (bTrack.type !== aTrack.type) tChanges.push("track.type");
+      if (Boolean(bTrack.isMuted) !== Boolean(aTrack.isMuted)) tChanges.push("track.isMuted");
+      if (Boolean(bTrack.isSoloMode) !== Boolean(aTrack.isSoloMode)) tChanges.push("track.isSoloMode");
+      if (JSON.stringify(bTrack.volume) !== JSON.stringify(aTrack.volume)) tChanges.push("track.volume");
+      if (JSON.stringify(bTrack.panpot) !== JSON.stringify(aTrack.panpot)) tChanges.push("track.panpot");
+      if ((bTrack.parts?.length ?? 0) !== (aTrack.parts?.length ?? 0)) tChanges.push("track.partsCount");
+    }
+    if (tChanges.length > 0) {
+      trackLevelChanges.push({ trackIndex: ti, fields: tChanges });
+      for (const f of tChanges) incrementCount(fieldChanges, f);
+    }
+
+    const bParts = bTrack && bTrack.type !== TRACK_TYPE.AUDIO && Array.isArray(bTrack.parts)
+      ? (bTrack.parts as VprVocalPart[])
+      : [];
+    const aParts = aTrack && aTrack.type !== TRACK_TYPE.AUDIO && Array.isArray(aTrack.parts)
+      ? (aTrack.parts as VprVocalPart[])
+      : [];
+    const maxParts = Math.max(bParts.length, aParts.length);
+
+    for (let pi = 0; pi < maxParts; pi++) {
+      const bPart = bParts[pi];
+      const aPart = aParts[pi];
+      const partLevelChanges = detectPartLevelChanges(bPart, aPart);
+      const noteDiff = comparePartNotes(bPart?.notes ?? [], aPart?.notes ?? []);
+
+      notesAdded += noteDiff.notesAdded;
+      notesRemoved += noteDiff.notesRemoved;
+      notesModified += noteDiff.notesModified;
+      for (const [f, count] of Object.entries(noteDiff.fieldChanges)) {
+        incrementCount(fieldChanges, f, count);
+      }
+      for (const f of partLevelChanges) {
+        incrementCount(fieldChanges, f);
+      }
+
+      if (
+        noteDiff.notesAdded > 0 ||
+        noteDiff.notesRemoved > 0 ||
+        noteDiff.notesModified > 0 ||
+        partLevelChanges.length > 0
+      ) {
+        const entry: PartDiffBreakdown = {
+          trackIndex: ti,
+          partIndex: pi,
+          notesAdded: noteDiff.notesAdded,
+          notesRemoved: noteDiff.notesRemoved,
+          notesModified: noteDiff.notesModified,
+          fieldChanges: noteDiff.fieldChanges,
+        };
+        if (partLevelChanges.length > 0) {
+          entry.partLevelChanges = partLevelChanges;
+        }
+        byPart.push(entry);
+      }
+    }
+  }
 
   const changed = beforeSha256 !== afterSha256;
+  const fieldSummaryPart = Object.keys(fieldChanges).length > 0
+    ? `; fields: ${Object.entries(fieldChanges).map(([k, v]) => `${k}=${v}`).join(", ")}`
+    : "";
   const summary = changed
-    ? `tracks ${before.tracks.length}→${after.tracks.length}, notes +${notesAdded}/-${notesRemoved}/~${notesModified}`
+    ? `tracks ${before.tracks.length}→${after.tracks.length}, notes +${notesAdded}/-${notesRemoved}/~${notesModified}${fieldSummaryPart}`
     : "no byte-level change";
 
-  return {
+  const result: EditDiffSummary = {
     changed,
     beforeSha256,
     afterSha256,
@@ -507,4 +792,24 @@ export function computeSequenceDiff(
     notesModified,
     summary,
   };
+  if (Object.keys(fieldChanges).length > 0) {
+    result.fieldChanges = fieldChanges;
+  }
+  if (byPart.length > 0) {
+    result.byPart = byPart;
+  }
+  if (trackLevelChanges.length > 0) {
+    result.trackLevelChanges = trackLevelChanges;
+  }
+  if (options?.expectedFields && options.expectedFields.length > 0) {
+    const unexpected: Record<string, number> = {};
+    for (const [field, count] of Object.entries(fieldChanges)) {
+      if (!isExpectedField(field, options.expectedFields)) {
+        unexpected[field] = count;
+      }
+    }
+    result.nonTargetFieldChanges = unexpected;
+  }
+
+  return result;
 }

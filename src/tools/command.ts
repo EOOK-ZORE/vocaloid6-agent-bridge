@@ -1,25 +1,17 @@
+import { acquireLock, getProjectLockPath } from "../guard/lock.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { ScaleName, StructureName } from "../compose/generator.js";
-import { generateDraftWithProvider } from "../compose/provider.js";
-import {
-  buildHarmonyAiTrackFromParts,
-  type HarmonyIntervalType,
-} from "../harmony/generator.js";
-import {
-  alignLyricUnitsToCount,
-  prepareLyricsUnified,
-  type LyricLangMode,
-  type MelismaMode,
-} from "../lyrics/align.js";
 import { okResult, type BridgeRuntime } from "../runtime.js";
 import { extractScoreTrackToVprNotes } from "../score/index.js";
 import { exportSequenceToMidiFile } from "../score/midi-export.js";
 import type { MonophonicStrategy } from "../score/types.js";
 import {
   applyAiExpressionTuning,
+  compileNoteFilter,
+  matchesNoteFilter,
   upsertMidiEffect,
   type AiExpressionPresetName,
+  type CompiledNoteFilter,
 } from "../tuning/ai-params.js";
 import { transformPartCurve, type CurveTransformOp } from "../tuning/curves.js";
 import {
@@ -164,7 +156,6 @@ const GUARDED_MUTATION_ACTIONS = new Set<string>([
   "tune_ai_expression",
   "transform_curve",
   "transpose",
-  "generate_harmony",
   "add_audio_track",
   "remove_audio_track",
   "set_track_mix",
@@ -178,8 +169,25 @@ const GUARDED_MUTATION_ACTIONS = new Set<string>([
 
 const MAX_BATCH_OPERATIONS = 50;
 
+const PROJECT_WRITE_LOCK_ACTIONS = new Set<string>([
+  "create_project",
+  "import_score",
+  "rollback",
+  "batch",
+  ...GUARDED_MUTATION_ACTIONS,
+]);
+
+function extractExpectedChangedFields(args: Record<string, unknown>): string[] | undefined {
+  if (!Array.isArray(args.expectedChangedFields)) return undefined;
+  const list = args.expectedChangedFields
+    .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    .map((x) => x.trim());
+  return list.length > 0 ? list : undefined;
+}
+
 /**
  * 执行受乐观锁 + 分层自动本地快照 + 单次打包原子写盘保护的已有工程修改。
+ * 当 args.dryRun=true（且为 batch / tune_ai_expression）时，仅在内存预览命中与结构化 Diff，不写盘、不建快照、不消费 contextId。
  */
 async function executeGuardedMutation(
   runtime: BridgeRuntime,
@@ -192,27 +200,66 @@ async function executeGuardedMutation(
 ): Promise<ToolResult<Record<string, unknown>>> {
   const args = params.args ?? {};
   const expectedEffect: ExpectedEffect = params.expectedEffect ?? "allowAlreadySatisfied";
+  const isDryRun =
+    args.dryRun === true && (params.action === "tune_ai_expression" || params.action === "batch");
+  const expectedFields = extractExpectedChangedFields(args);
+  const diffOpts = expectedFields ? { expectedFields } : undefined;
   const projectPath = runtime.resolveProjectPath(
     typeof args.projectPath === "string" ? args.projectPath : undefined,
   );
 
-  // 1. 校验乐观锁 writeIntent contextId 与磁盘 SHA-256
-  await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
-
-  // 2. 无损读取最新 .vpr，保留写前 sequence 深拷贝与 extraEntries 浅引用列表（音频字节零拷贝）
+  // 1. 先做轻量凭证校验（无需先读盘算大文件哈希），再单次读取 .vpr 并复用其 SHA-256 完成乐观锁核对
+  const token = runtime.contextGuard.verifyWriteContextToken(params.contextId, projectPath);
   const archive = await readVprArchive(projectPath);
+  await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath, archive.sha256);
+
   const beforeClone = structuredClone(archive.sequence);
   const beforeExtraEntries = [...archive.extraEntries];
 
-  // 3. 在内存中执行修改（允许安全增删 Project/Audio/* 音频资产）
+  // 2. 在内存中执行修改（允许安全增删 Project/Audio/* 音频资产）
   const mutationInfo = await mutate(archive.sequence, args, archive.extraEntries);
+
+  // 3. 预览模式（dryRun）：零打包、零快照、零写盘、保留 contextId 供确认后直接复用
+  if (isDryRun) {
+    const beforeJson = JSON.stringify(beforeClone);
+    const afterJson = JSON.stringify(archive.sequence);
+    const previewAfterHash =
+      beforeJson === afterJson ? archive.sha256 : computeSha256(Buffer.from(afterJson, "utf8"));
+    const previewDiff = computeSequenceDiff(
+      beforeClone,
+      archive.sequence,
+      archive.sha256,
+      previewAfterHash,
+      diffOpts,
+    );
+    const payload: Record<string, unknown> = {
+      action: params.action,
+      dryRun: true,
+      projectPath: archive.filePath,
+      fileSha256: archive.sha256,
+      contextIdPreserved: true,
+      summary: mutationInfo.summary,
+      diff: previewDiff,
+    };
+    if (mutationInfo.details) {
+      payload.details = mutationInfo.details;
+    }
+    const opts: { warnings?: string[]; nextStepHint: string } = {
+      nextStepHint:
+        "dryRun 预览完成，未修改磁盘也未消耗 contextId；确认命中范围与 diff 无误后去掉 dryRun=true 即可正式落盘。",
+    };
+    if (mutationInfo.warnings && mutationInfo.warnings.length > 0) {
+      opts.warnings = mutationInfo.warnings;
+    }
+    return okResult(payload, opts);
+  }
 
   // 4. 仅执行一次打包（内置 phoneme 红线门禁 + 音频 STORE/DEFLATE_FAST 策略），直接复用于落盘
   const packedBuf = await packVprBuffer(archive.sequence, archive.extraEntries, {
     audioCompression: runtime.config.audioZipCompression,
   });
   const packedSha = computeSha256(packedBuf);
-  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, packedSha);
+  const diff = computeSequenceDiff(beforeClone, archive.sequence, archive.sha256, packedSha, diffOpts);
 
   if (!diff.changed && expectedEffect === "mustChange") {
     throw new BridgeError(
@@ -236,33 +283,27 @@ async function executeGuardedMutation(
     afterExtraEntries: archive.extraEntries,
   });
 
-  const written = await writePackedVprAtomic(archive.filePath, packedBuf, packedSha);
-  await runtime.snapshotStore.updateSnapshotAfterHash(
-    archive.filePath,
-    snapshot.snapshotId,
-    written.sha256,
-  );
-
-  // 6. 吊销已消费的旧 contextId，记录最新版本供热文件夹 WAV 自动绑定
-  if (params.contextId) {
-    runtime.contextGuard.consumeContext(params.contextId);
-  }
-  runtime.activeProjectPath = written.filePath;
-  await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+  const written = await writePackedVprAtomic(archive.filePath, packedBuf, packedSha, async () => {
+    await runtime.contextGuard.verifyWriteContext(params.contextId, projectPath);
+  });
+  const warnings = [...(mutationInfo.warnings ?? [])];
+  await afterCommit(warnings, "吊销写入凭证", () => runtime.contextGuard.consumeContext(token.contextId));
+  await afterCommit(warnings, "更新快照索引", () =>
+    runtime.snapshotStore.updateSnapshotAfterHash(archive.filePath, snapshot.snapshotId, written.sha256));
+  await recordRevision(runtime, written, warnings);
 
   const finalDiff = computeSequenceDiff(
     beforeClone,
     archive.sequence,
     archive.sha256,
     written.sha256,
+    diffOpts,
   );
 
   const okOpts: { warnings?: string[]; nextStepHint: string } = {
     nextStepHint: REVERT_HINT,
   };
-  if (mutationInfo.warnings && mutationInfo.warnings.length > 0) {
-    okOpts.warnings = mutationInfo.warnings;
-  }
+  if (warnings.length) okOpts.warnings = warnings;
 
   const payload: Record<string, unknown> = {
     action: params.action,
@@ -281,7 +322,49 @@ async function executeGuardedMutation(
   return okResult(payload, okOpts);
 }
 
+// Once the archive has been replaced, maintenance failures must not invite replay.
+async function afterCommit(warnings: string[], label: string, run: () => unknown): Promise<void> {
+  try {
+    await run();
+  } catch (err) {
+    warnings.push(`工程已保存，请勿重复执行。${label}失败: ${String(err)}`);
+  }
+}
+
+async function recordRevision(
+  runtime: BridgeRuntime,
+  written: { filePath: string; sha256: string },
+  warnings: string[],
+): Promise<void> {
+  runtime.activeProjectPath = written.filePath;
+  await afterCommit(warnings, "记录热文件夹版本", () =>
+    runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256));
+}
+
 export async function handleCommand(
+  runtime: BridgeRuntime,
+  params: CommandParams,
+): Promise<ToolResult<Record<string, unknown>>> {
+  const isDryRun =
+    params.args?.dryRun === true && (params.action === "tune_ai_expression" || params.action === "batch");
+  const explicit = params.args?.projectPath;
+  const target = (typeof explicit === "string" && explicit.trim()) || runtime.activeProjectPath;
+  if (!target || isDryRun || !PROJECT_WRITE_LOCK_ACTIONS.has(params.action)) {
+    return executeCommand(runtime, params);
+  }
+  const projectPath = path.resolve(target);
+  const lockFile = getProjectLockPath(runtime.config.locksDir, projectPath);
+  const release = acquireLock(lockFile, {
+    metadata: { projectPath, action: params.action },
+  });
+  try {
+    return await executeCommand(runtime, params);
+  } finally {
+    release();
+  }
+}
+
+async function executeCommand(
   runtime: BridgeRuntime,
   params: CommandParams,
 ): Promise<ToolResult<Record<string, unknown>>> {
@@ -417,8 +500,8 @@ export async function handleCommand(
     const written = await writeVprArchiveAtomic(absPath, seq, [], {
       audioCompression: runtime.config.audioZipCompression,
     });
-    runtime.activeProjectPath = written.filePath;
-    await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
+    const warnings: string[] = [];
+    await recordRevision(runtime, written, warnings);
 
     return okResult(
       {
@@ -429,139 +512,7 @@ export async function handleCommand(
         voice,
         overview: summarizeSequence(seq),
       },
-      { nextStepHint: "新工程已生成，可使用 v6_editor(operation='open_or_reload') 在 VOCALOID6 中打开。" },
-    );
-  }
-
-  if (action === "compose_draft") {
-    const rawPath = typeof args.projectPath === "string" ? args.projectPath.trim() : "";
-    const lyrics = typeof args.lyrics === "string" ? args.lyrics : "";
-    if (!rawPath || !lyrics.trim()) {
-      throw new BridgeError("INVALID_ARGS", "compose_draft 需要非空的 projectPath 与 lyrics 参数。");
-    }
-    const absPath = path.resolve(rawPath);
-    const overwrite = Boolean(args.overwrite);
-    await assertNotExistsUnlessOverwrite(absPath, overwrite);
-
-    const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
-      includeUnindexedBuiltins: false,
-    });
-    const voice = resolveVoicebank(
-      voicebanks,
-      typeof args.voice === "string" ? args.voice : undefined,
-    );
-
-    const composeInput: Parameters<typeof generateDraftWithProvider>[0] = {
-      lyrics,
-    };
-    if (
-      args.lang === "ja" ||
-      args.lang === "en" ||
-      args.lang === "zh" ||
-      args.lang === "mixed" ||
-      args.lang === "auto"
-    ) {
-      composeInput.lang = args.lang as LyricLangMode;
-    }
-    if (args.readings && typeof args.readings === "object") {
-      composeInput.readings = args.readings as Record<string, string>;
-    }
-    if (args.customSyllables && typeof args.customSyllables === "object") {
-      composeInput.customSyllables = args.customSyllables as Record<string, string[]>;
-    }
-    if (args.customPinyin && typeof args.customPinyin === "object") {
-      composeInput.customPinyin = args.customPinyin as Record<string, string>;
-    }
-    if (typeof args.key === "string") composeInput.key = args.key;
-    if (
-      args.scale === "major" ||
-      args.scale === "minor" ||
-      args.scale === "pentatonic" ||
-      args.scale === "minor_penta"
-    ) {
-      composeInput.scale = args.scale as ScaleName;
-    }
-    if (typeof args.tempo === "number") composeInput.tempo = args.tempo;
-    if (args.structure === "simple" || args.structure === "pop" || args.structure === "ballad") {
-      composeInput.structure = args.structure as StructureName;
-    }
-    if (typeof args.emotion === "string") composeInput.emotion = args.emotion;
-    if (typeof args.seed === "number") composeInput.seed = args.seed;
-
-    const providerOpts: Parameters<typeof generateDraftWithProvider>[1] = {};
-    if (args.engine === "auto" || args.engine === "builtin" || args.engine === "external") {
-      providerOpts.engine = args.engine;
-    }
-    const extUrl =
-      typeof args.providerUrl === "string" && args.providerUrl.trim()
-        ? args.providerUrl.trim()
-        : runtime.config.externalComposerUrl;
-    if (extUrl) providerOpts.externalUrl = extUrl;
-    if (runtime.config.externalComposerToken) {
-      providerOpts.externalToken = runtime.config.externalComposerToken;
-    }
-    if (typeof args.fallbackToBuiltin === "boolean") {
-      providerOpts.fallbackToBuiltin = args.fallbackToBuiltin;
-    }
-
-    const { draft, providerUsed, fallbackApplied } = await generateDraftWithProvider(
-      composeInput,
-      providerOpts,
-    );
-    const title =
-      typeof args.title === "string" && args.title.trim()
-        ? args.title.trim()
-        : path.basename(absPath, path.extname(absPath));
-
-    // 确保 AI 轨 Part 级 langIDs 覆盖音符实际使用的全部语种
-    const langSet = new Set<number>(voice.langIDs);
-    for (const n of draft.notes) {
-      if (typeof n.langID === "number") langSet.add(n.langID);
-    }
-
-    const seq = createVprSequence({
-      title,
-      bpm: draft.bpm,
-      trackType: TRACK_TYPE.AI,
-      voiceCompID: voice.compID,
-      voiceName: voice.name,
-      langIDs: Array.from(langSet).sort((a, b) => a - b),
-      notes: draft.notes,
-    });
-
-    const written = await writeVprArchiveAtomic(absPath, seq, [], {
-      audioCompression: runtime.config.audioZipCompression,
-    });
-    runtime.activeProjectPath = written.filePath;
-    await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
-
-    const opts: { warnings?: string[]; nextStepHint: string } = {
-      nextStepHint: "已生成结构化 AI 轨初稿 .vpr，可用 v6_editor(operation='open_or_reload') 打开试听，或调用 v6_review(operation='preflight') 体检。",
-    };
-    if (draft.warnings.length > 0) {
-      opts.warnings = draft.warnings;
-    }
-
-    return okResult(
-      {
-        action,
-        projectPath: written.filePath,
-        fileSha256: written.sha256,
-        sizeBytes: written.sizeBytes,
-        voice,
-        composeMeta: {
-          providerUsed,
-          fallbackApplied,
-          bpm: draft.bpm,
-          key: draft.key,
-          scale: draft.scale,
-          structure: draft.structure,
-          emotion: draft.emotion,
-          noteCount: draft.notes.length,
-          unconvertedKanji: draft.unconvertedKanji,
-        },
-      },
-      opts,
+      { warnings, nextStepHint: "新工程已生成，可使用 v6_editor(operation='open_or_reload') 在 VOCALOID6 中打开。" },
     );
   }
 
@@ -758,10 +709,8 @@ export async function handleCommand(
       const written = await writeVprArchiveAtomic(absProjectPath, seq, audioImport.assets, {
         audioCompression: runtime.config.audioZipCompression,
       });
-      runtime.activeProjectPath = written.filePath;
-      await runtime.watchStore.recordActiveProjectRevision(written.filePath, written.sha256);
-
       const warnings: string[] = [...audioImport.warnings];
+      await recordRevision(runtime, written, warnings);
       if (extracted.skippedIncompatiblePhonemeCount > 0) {
         warnings.push(
           `有 ${extracted.skippedIncompatiblePhonemeCount} 处非标准自定义音素已回退交由 V6 原生 G2PA 重算。`,
@@ -988,7 +937,6 @@ export async function handleCommand(
     details: {
       supportedActions: [
         "create_project",
-        "compose_draft",
         "batch",
         ...Array.from(GUARDED_MUTATION_ACTIONS),
         "import_score",
@@ -1148,87 +1096,121 @@ async function applyInMemoryMutation(
   }
 
   if (action === "set_lyrics") {
-      if (typeof a.trackIndex !== "number" || typeof a.text !== "string" || !a.text.trim()) {
-        throw new BridgeError("INVALID_ARGS", "set_lyrics 需要 trackIndex 与非空 text 参数。");
+      if (typeof a.trackIndex !== "number" || !Array.isArray(a.lyrics) || a.lyrics.length === 0) {
+        throw new BridgeError(
+          "INVALID_ARGS",
+          "set_lyrics 需要 trackIndex 与非空 lyrics 数组（每项为字符串或 { lyric, phoneme?, isProtected?, langID? }）。",
+        );
       }
       const partIndex = typeof a.partIndex === "number" ? a.partIndex : 0;
       const startNoteIndex = typeof a.startNoteIndex === "number" ? Math.max(0, Math.floor(a.startNoteIndex)) : 0;
+      const defaultLangID =
+        typeof a.defaultLangID === "number" && Number.isInteger(a.defaultLangID)
+          ? a.defaultLangID
+          : undefined;
+      const extendTailWithDash = a.extendTailWithDash === true;
       const { track, part } = getTargetPart(seq, a.trackIndex, partIndex);
       const notes = part.notes ?? [];
-
-      const prepOpts: Parameters<typeof prepareLyricsUnified>[1] = {};
-      if (
-        a.lang === "ja" ||
-        a.lang === "en" ||
-        a.lang === "zh" ||
-        a.lang === "mixed" ||
-        a.lang === "auto"
-      ) {
-        prepOpts.lang = a.lang as LyricLangMode;
-      }
-      if (a.readings && typeof a.readings === "object") {
-        prepOpts.readings = a.readings as Record<string, string>;
-      }
-      if (a.customSyllables && typeof a.customSyllables === "object") {
-        prepOpts.customSyllables = a.customSyllables as Record<string, string[]>;
-      }
-      if (a.customPinyin && typeof a.customPinyin === "object") {
-        prepOpts.customPinyin = a.customPinyin as Record<string, string>;
-      }
-      if (a.explicitPhonemes && typeof a.explicitPhonemes === "object") {
-        prepOpts.explicitPhonemes = a.explicitPhonemes as Record<string, string>;
-      }
-      if (a.phonemeOverridesByIndex && typeof a.phonemeOverridesByIndex === "object") {
-        const byIdx: Record<number, string> = {};
-        for (const [k, v] of Object.entries(a.phonemeOverridesByIndex as Record<string, unknown>)) {
-          const idx = Number.parseInt(k, 10);
-          if (Number.isInteger(idx) && typeof v === "string") byIdx[idx] = v;
-        }
-        prepOpts.phonemeOverridesByIndex = byIdx;
-      }
-      if (a.sokuonPolicy === "skip" || a.sokuonPolicy === "keep" || a.sokuonPolicy === "sil_note") {
-        prepOpts.sokuonPolicy = a.sokuonPolicy;
-      }
-      if (typeof a.lockNPhoneme === "boolean") {
-        prepOpts.lockNPhoneme = a.lockNPhoneme;
-      }
-
-      const prep = prepareLyricsUnified(a.text, prepOpts);
-      const melismaMode: MelismaMode = a.melismaMode === "extend_tail" ? "extend_tail" : "none";
       const remainingNotes = Math.max(0, notes.length - startNoteIndex);
-      const aligned = alignLyricUnitsToCount(prep.units, remainingNotes, melismaMode);
 
-      for (let i = 0; i < aligned.length; i++) {
+      const entries: Array<{ lyric: string; phoneme: string; isProtected: boolean; langID?: number }> = [];
+      for (let i = 0; i < a.lyrics.length; i++) {
+        const raw = a.lyrics[i];
+        let lyric = "";
+        let explicitPhoneme: unknown;
+        let explicitProtected: unknown;
+        let itemLangID: number | undefined;
+
+        if (typeof raw === "string") {
+          lyric = raw.trim();
+        } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          const obj = raw as Record<string, unknown>;
+          lyric = typeof obj.lyric === "string" ? obj.lyric.trim() : "";
+          explicitPhoneme = obj.phoneme;
+          explicitProtected = obj.isProtected;
+          if (typeof obj.langID === "number" && Number.isInteger(obj.langID)) {
+            itemLangID = obj.langID;
+          }
+        }
+        if (!lyric) {
+          throw new BridgeError("INVALID_ARGS", `set_lyrics lyrics[${i}] 必须包含非空 lyric 字符串。`);
+        }
+
+        const effectiveLangID = itemLangID ?? defaultLangID;
+        let phoneme: string;
+        let isProtected: boolean;
+        if (explicitPhoneme !== undefined) {
+          phoneme = validateExplicitPhonemeField(explicitPhoneme, `lyrics[${i}]`);
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : true;
+        } else if (lyric === "-" || lyric === "ー") {
+          phoneme = "-";
+          const langForDash = effectiveLangID ?? notes[startNoteIndex + i]?.langID ?? LANG_ID.JAPANESE;
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : langForDash !== LANG_ID.JAPANESE;
+        } else if (
+          (lyric === "っ" || lyric === "ッ") &&
+          (effectiveLangID ?? notes[startNoteIndex + i]?.langID ?? LANG_ID.JAPANESE) === LANG_ID.JAPANESE
+        ) {
+          phoneme = "Sil";
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : false;
+        } else {
+          phoneme = SAFE_G2PA_PLACEHOLDER_PHONEME;
+          isProtected = typeof explicitProtected === "boolean" ? explicitProtected : false;
+        }
+
+        const entry: { lyric: string; phoneme: string; isProtected: boolean; langID?: number } = {
+          lyric,
+          phoneme,
+          isProtected,
+        };
+        if (effectiveLangID !== undefined) entry.langID = effectiveLangID;
+        entries.push(entry);
+      }
+
+      if (extendTailWithDash && entries.length > 0 && entries.length < remainingNotes) {
+        const tailLang = entries[entries.length - 1]?.langID ?? defaultLangID ?? LANG_ID.JAPANESE;
+        while (entries.length < remainingNotes) {
+          entries.push({
+            lyric: "-",
+            phoneme: "-",
+            isProtected: tailLang !== LANG_ID.JAPANESE,
+            langID: tailLang,
+          });
+        }
+      }
+
+      const applyCount = Math.min(entries.length, remainingNotes);
+      for (let i = 0; i < applyCount; i++) {
         const note = notes[startNoteIndex + i]!;
-        const unit = aligned[i]!;
-        note.lyric = unit.lyric;
-        note.phoneme = unit.phoneme;
-        note.isProtected = unit.isProtected;
-        if (track.type === TRACK_TYPE.AI) {
-          note.langID = unit.langID;
+        const entry = entries[i]!;
+        note.lyric = entry.lyric;
+        note.phoneme = entry.phoneme;
+        note.isProtected = entry.isProtected;
+        if (track.type === TRACK_TYPE.AI && entry.langID !== undefined) {
+          note.langID = entry.langID;
         }
       }
 
       // 若为 AI 轨且填入新语种，自动补齐 Part 级 aiVoice.langIDs 以支持多语种混唱
       if (track.type === TRACK_TYPE.AI && part.aiVoice) {
         const langSet = new Set(part.aiVoice.langIDs.map((l) => l.langID));
-        for (const unit of aligned) {
-          langSet.add(unit.langID);
+        for (let i = 0; i < applyCount; i++) {
+          const lid = entries[i]?.langID;
+          if (lid !== undefined) langSet.add(lid);
         }
         part.aiVoice.langIDs = Array.from(langSet)
           .sort((x, y) => x - y)
           .map((langID) => ({ langID }));
       }
 
-      const warnings = [...prep.warnings];
-      if (prep.units.length > remainingNotes) {
+      const warnings: string[] = [];
+      if (entries.length > remainingNotes) {
         warnings.push(
-          `歌词共 ${prep.units.length} 拍，但从 note#${startNoteIndex} 起仅剩 ${remainingNotes} 个音符，已截断填入前 ${aligned.length} 拍。`,
+          `歌词共 ${entries.length} 拍，但从 note#${startNoteIndex} 起仅剩 ${remainingNotes} 个音符，已截断填入前 ${applyCount} 拍。`,
         );
       }
 
       return {
-        summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${aligned.length} 个音符歌词 (${prep.detectedLang})`,
+        summary: `track#${a.trackIndex}/part#${partIndex} 更新 ${applyCount} 个音符歌词`,
         warnings,
       };
   }
@@ -1340,6 +1322,8 @@ async function applyInMemoryMutation(
       const startTick = typeof a.barStart === "number" ? barToTick(a.barStart, timeSigs) : 0;
       const endTick =
         typeof a.barEnd === "number" ? barToTick(a.barEnd + 1, timeSigs) : Number.MAX_SAFE_INTEGER;
+      const noteFilter: CompiledNoteFilter | null =
+        a.where !== undefined ? compileNoteFilter(a.where) : null;
 
       const tuneOpts: Parameters<typeof applyAiExpressionTuning>[2] = {};
       if (typeof a.preset === "string") tuneOpts.preset = a.preset as AiExpressionPresetName;
@@ -1359,34 +1343,53 @@ async function applyInMemoryMutation(
       let totalModified = 0;
       let presetApplied: string | null = null;
       const touchedParts: number[] = [];
+      const matchedByPart: Array<{ partIndex: number; count: number; sampleNoteIndices: number[] }> = [];
 
       for (const pi of targetPartIndices) {
         const part = track.parts[pi] as VprVocalPart;
         const allNotes = part.notes ?? [];
         const partOffset = part.pos ?? 0;
 
-        let targetNotes: VprNote[];
+        let candidates: Array<{ index: number; note: VprNote }>;
         if (Array.isArray(a.noteIndices) && a.noteIndices.length > 0 && targetPartIndices.length === 1) {
-          targetNotes = [];
+          candidates = [];
           for (const rawIdx of a.noteIndices) {
             if (typeof rawIdx === "number" && Number.isInteger(rawIdx) && allNotes[rawIdx]) {
-              targetNotes.push(allNotes[rawIdx]!);
+              candidates.push({ index: rawIdx, note: allNotes[rawIdx]! });
             }
           }
         } else {
-          targetNotes = allNotes.filter((n) => {
+          candidates = [];
+          for (let ni = 0; ni < allNotes.length; ni++) {
+            const n = allNotes[ni];
+            if (!n) continue;
             const absPos = partOffset + n.pos;
-            return absPos >= startTick && absPos < endTick;
-          });
+            if (absPos >= startTick && absPos < endTick) {
+              candidates.push({ index: ni, note: n });
+            }
+          }
         }
 
-        if (targetNotes.length === 0 && targetPartIndices.length > 1) {
+        const matched = noteFilter
+          ? candidates.filter(({ note }) => matchesNoteFilter(note, noteFilter))
+          : candidates;
+
+        if (matched.length === 0 && (targetPartIndices.length > 1 || noteFilter !== null)) {
           continue;
         }
-        const res = applyAiExpressionTuning(part, targetNotes, tuneOpts);
+        const res = applyAiExpressionTuning(
+          part,
+          matched.map((m) => m.note),
+          tuneOpts,
+        );
         totalModified += res.modifiedNoteCount;
         if (res.presetApplied) presetApplied = res.presetApplied;
         touchedParts.push(pi);
+        matchedByPart.push({
+          partIndex: pi,
+          count: matched.length,
+          sampleNoteIndices: matched.slice(0, 20).map((m) => m.index),
+        });
       }
 
       return {
@@ -1394,6 +1397,8 @@ async function applyInMemoryMutation(
         details: {
           affectedPartIndices: touchedParts,
           modifiedNoteCount: totalModified,
+          matchedCount: totalModified,
+          matchedByPart,
           presetApplied,
         },
       };
@@ -1473,80 +1478,6 @@ async function applyInMemoryMutation(
       const res = transformPartCurve(part, a.controllerName.trim(), rangeStart, rangeEnd, op);
       return {
         summary: `track#${a.trackIndex}/part#${partIndex} 曲线 ${a.controllerName.trim()} (${a.mode}) [${rangeStart}, ${rangeEnd}]: ${res.beforeInRange}→${res.afterInRange} 点`,
-      };
-  }
-
-  if (action === "generate_harmony") {
-      if (
-        typeof a.sourceTrackIndex !== "number" ||
-        typeof a.key !== "string" ||
-        !a.key.trim() ||
-        typeof a.interval !== "string"
-      ) {
-        throw new BridgeError("INVALID_ARGS", "generate_harmony 需要 sourceTrackIndex、key 与 interval 参数。");
-      }
-      const srcTrack = seq.tracks[a.sourceTrackIndex];
-      if (!srcTrack) {
-        throw new BridgeError("TARGET_NOT_FOUND", `找不到轨道 #${a.sourceTrackIndex}`);
-      }
-      assertWritableVocalTrack(srcTrack, a.sourceTrackIndex);
-
-      const hasBarRange = typeof a.barStart === "number" || typeof a.barEnd === "number";
-      const sourcePartIndices = resolveTargetPartIndices(
-        srcTrack,
-        a.sourceTrackIndex,
-        a.sourcePartIndex,
-        hasBarRange,
-      );
-      const sourceParts = sourcePartIndices.map((pi) => srcTrack.parts[pi] as VprVocalPart);
-      const primarySourcePart = sourceParts[0]!;
-
-      let voiceCompID = primarySourcePart.aiVoice?.compID ?? primarySourcePart.voice?.compID ?? "";
-      let voiceName =
-        seq.voices.find((v) => v.compID === voiceCompID)?.name || voiceCompID;
-      let langIDs =
-        primarySourcePart.aiVoice?.langIDs.map((l) => l.langID) ?? [LANG_ID.JAPANESE, LANG_ID.ENGLISH, LANG_ID.CHINESE];
-
-      if (typeof a.voice === "string" && a.voice.trim()) {
-        const voicebanks = await discoverVoicebanks(runtime.config.voicebankCachePath, {
-          includeUnindexedBuiltins: false,
-        });
-        const resolved = resolveVoicebank(voicebanks, a.voice);
-        voiceCompID = resolved.compID;
-        voiceName = resolved.name;
-        langIDs = resolved.langIDs;
-      }
-
-      if (!voiceCompID) {
-        throw new BridgeError("VOICEBANK_NOT_FOUND", "无法确定和声轨声库 compID，请通过 voice 参数指定。");
-      }
-      ensureVoiceDeclared(seq, voiceCompID, voiceName);
-
-      const timeSigs = seq.masterTrack?.timeSig?.events ?? [];
-      const hOpts: Parameters<typeof buildHarmonyAiTrackFromParts>[0] = {
-        sourceParts,
-        key: a.key.trim(),
-        interval: a.interval as HarmonyIntervalType,
-        voiceCompID,
-        langIDs,
-      };
-      if (a.scale === "major" || a.scale === "minor") hOpts.scale = a.scale;
-      if (typeof a.trackName === "string" && a.trackName.trim()) hOpts.trackName = a.trackName.trim();
-      if (typeof a.barStart === "number") hOpts.rangeStartTick = barToTick(a.barStart, timeSigs);
-      if (typeof a.barEnd === "number") hOpts.rangeEndTick = barToTick(a.barEnd + 1, timeSigs);
-      if (typeof a.velocityScale === "number") hOpts.velocityScale = a.velocityScale;
-
-      const built = buildHarmonyAiTrackFromParts(hOpts);
-      seq.tracks.push(built.track);
-
-      return {
-        summary: `基于 track#${a.sourceTrackIndex} 生成和声 AI 轨「${built.track.name}」(${built.partCount} Part, ${built.noteCount} 音符, ${a.key} ${built.scaleUsed})`,
-        details: {
-          newTrackIndex: seq.tracks.length - 1,
-          partCount: built.partCount,
-          noteCount: built.noteCount,
-          scaleUsed: built.scaleUsed,
-        },
       };
   }
 

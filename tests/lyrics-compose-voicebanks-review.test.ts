@@ -2,11 +2,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { composeStructuredDraft } from "../src/compose/generator.js";
-import { prepareJapaneseLyrics } from "../src/lyrics/japanese.js";
 import { analyzeWavBasic, runStaticPreflight } from "../src/review/preflight.js";
 import { BridgeRuntime } from "../src/runtime.js";
 import { handleCommand } from "../src/tools/command.js";
+import { handleQuery } from "../src/tools/query.js";
 import {
   discoverVoicebanks,
   importVoicebanksFromTemplateVpr,
@@ -55,40 +54,7 @@ function buildSyntheticWav(samples: number[], sampleRate = 44100): Buffer {
   return buf;
 }
 
-describe("日文预处理、轻量作曲、双通道声库与预检/音频质检", () => {
-  it("日文预处理正确合并拗音、处理促音/长音、应用 readings 并对未转汉字告警", () => {
-    const res = prepareJapaneseLyrics("桜しゃーっ夜", {
-      readings: { 桜: "さくら" },
-    });
-    expect(res.units.map((u) => u.lyric)).toEqual(["さ", "く", "ら", "しゃ", "-", "っ", "夜"]);
-    expect(res.units[3]?.phoneme).toBe("a");
-    expect(res.units[3]?.isProtected).toBe(false);
-    expect(res.units[5]?.phoneme).toBe("Sil");
-    expect(res.units[5]?.isProtected).toBe(true);
-    expect(res.unconvertedKanji).toEqual(["夜"]);
-    expect(res.warnings.length).toBe(1);
-  });
-
-  it("纯 TS 轻量自动作曲生成合法音符并全量满足非空 phoneme 规则", () => {
-    const draft = composeStructuredDraft({
-      lyrics: "さくらさいたよるのかぜ",
-      key: "Am",
-      tempo: 118,
-      structure: "ballad",
-      emotion: "温柔",
-      seed: 7,
-    });
-    expect(draft.scale).toBe("minor");
-    expect(draft.emotion).toBe("gentle");
-    expect(draft.notes.length).toBe(11);
-    for (const n of draft.notes) {
-      expect(n.phoneme.trim().length).toBeGreaterThan(0);
-      expect(n.isProtected).toBe(false);
-      expect(n.number).toBeGreaterThanOrEqual(48);
-      expect(n.number).toBeLessThanOrEqual(84);
-    }
-  });
-
+describe("双通道声库索引、静态预检、轻量音频质检与安全起稿闭环", () => {
   it("双通道声库索引：解析 Windows 注册表文本 + 模板 .vpr 采集写入缓存", async () => {
     const sampleReg = [
       "HKEY_LOCAL_MACHINE\\SOFTWARE\\VOCALOID6\\Voice\\Components\\BLKEA452HDSKXLD7",
@@ -172,7 +138,7 @@ describe("日文预处理、轻量作曲、双通道声库与预检/音频质检
     expect(qc.warnings.some((w) => w.includes("削波"))).toBe(true);
   });
 
-  it("compose_draft 端到端产出合法 AI 轨 .vpr 文件", async () => {
+  it("create_project + add_notes 端到端产出合法 AI 轨 .vpr 文件", async () => {
     const dir = await makeTempDir();
     const outPath = path.join(dir, "draft.vpr");
     const runtime = new BridgeRuntime({
@@ -182,17 +148,43 @@ describe("日文预处理、轻量作曲、双通道声库与预检/音频质检
       watchDir: path.join(dir, ".v6-bridge", "watch"),
     });
 
-    const res = await handleCommand(runtime, {
-      action: "compose_draft",
+    const created = await handleCommand(runtime, {
+      action: "create_project",
       args: {
         projectPath: outPath,
-        lyrics: "さくらさいた",
+        bpm: 120,
         voice: "BLPN54Z9CDYTPLCB",
-        emotion: "happy",
-        structure: "simple",
       },
     });
-    expect(res.ok).toBe(true);
+    expect(created.ok).toBe(true);
+
+    const q = await handleQuery(runtime, {
+      action: "project_overview",
+      contextMode: "writeIntent",
+      args: { projectPath: outPath },
+    });
+    expect(q.ok).toBe(true);
+    if (!q.ok) return;
+
+    const lyrics = ["さ", "く", "ら", "さ", "い", "た"];
+    const added = await handleCommand(runtime, {
+      action: "add_notes",
+      contextId: String(q.data.contextId),
+      args: {
+        projectPath: outPath,
+        trackIndex: 0,
+        notes: lyrics.map((lyric, i) => ({
+          pos: i * 480,
+          duration: 480,
+          number: 60 + i,
+          lyric,
+          phoneme: "a",
+          isProtected: false,
+        })),
+      },
+    });
+    expect(added.ok).toBe(true);
+
     const loaded = await readVprArchive(outPath);
     expect(loaded.sequence.tracks[0]?.type).toBe(2);
     const part = loaded.sequence.tracks[0]!.parts[0] as VprVocalPart;
