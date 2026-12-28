@@ -34,6 +34,8 @@ vocaloid6-agent-bridge doctor     # 检查 VOCALOID6 安装、声库、锁状态
 | **精简 MCP** | `node dist/src/index.js --lite`（或 `V6MCP_TOOL_PROFILE=lite`） | 1 个 `v6` 工具 | 仅支持 MCP 的聊天客户端（如 Claude Desktop） |
 | **完整 MCP** | `node dist/src/index.js` | 6 个聚合工具 | 希望按职责展示工具列表的 MCP 客户端 |
 
+> **关于 MCP 额外负担的提示**：增加 MCP 并非零成本——在不支持延迟加载的宿主中，工具定义会在所有对话（包括非音乐任务）中常驻上下文（完整 MCP 约 1,191 Token、精简 MCP 约 314 Token），同时拉长工具列表、分散路由注意力并多占一个常驻子进程。支持终端的 Agent **只装 Skill + Agent CLI 即可，不建议顺手重复挂载 MCP**；无终端客户端优先使用精简 MCP（`--lite`）。完整选型分析、Skill 安装与 MCP JSON 配置模板见 [使用说明与接入指南](docs/usage-guide_CN.md)。
+
 ### 典型精修闭环（Agent CLI）
 
 ```powershell
@@ -123,6 +125,8 @@ npm test            # Vitest 单元测试与 MCP stdio 端到端测试
 
 | 文档 | 内容 |
 | --- | --- |
+| [usage-guide_CN.md](docs/usage-guide_CN.md) | 接入模式选型、MCP 负担说明、Skill/MCP 配置模板与日常协作流程（[English](docs/usage-guide.md)） |
+| [prompt-cookbook.md](docs/prompt-cookbook.md) | 开箱即用的提示词示例（起稿、歌词切拍、AI 调教、质检与跨引擎流转） |
 | [ideas-and-deferred.md](docs/ideas-and-deferred.md) | 设计边界、移出代码的堆料/规则模块原因，以及后续演进构想 |
 | [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Agent CLI 快速操作规范与[工作流参考](skills/vocaloid6-agent-bridge/references/workflows.md) |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | VPR 6.5.1 归档结构、轨道枚举、`phoneme` 红线与参数规范 |

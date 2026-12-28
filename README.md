@@ -34,6 +34,8 @@ All three modes share one dispatch layer (`src/tools/dispatch.ts`) with identica
 | **Lite MCP** | `node dist/src/index.js --lite` (or `V6MCP_TOOL_PROFILE=lite`) | 1 `v6` tool | MCP-only chat clients (e.g. Claude Desktop) |
 | **Full MCP** | `node dist/src/index.js` | 6 aggregated tools | MCP clients that benefit from per-role tool listings |
 
+> **Note on MCP Overhead**: Registering an MCP server is not free—in hosts without lazy tool loading, its tool schemas stay in context even on unrelated tasks (~1,191 tokens for Full MCP vs. ~314 for Lite MCP), expand the tool list, and keep an extra background process running. If your agent has shell access, install **Skill + Agent CLI** only and **do not mount MCP redundantly**; reserve MCP (preferring `--lite`) for MCP-only hosts. See [docs/usage-guide.md](docs/usage-guide.md) for Skill installation, MCP JSON snippets, and workflow setup.
+
 ### Typical Editing Loop (Agent CLI)
 
 ```powershell
@@ -123,6 +125,8 @@ npm test            # Vitest unit & stdio MCP end-to-end tests
 
 | Document | Contents |
 | --- | --- |
+| [usage-guide.md](docs/usage-guide.md) | Access mode selection, MCP overhead analysis, Skill/MCP setup & daily workflow ([中文](docs/usage-guide_CN.md)) |
+| [prompt-cookbook.md](docs/prompt-cookbook.md) | Ready-to-use prompts for drafting, lyrics, AI expression tuning, QC & `.svp`/`.mid` exchange (简体中文) |
 | [ideas-and-deferred.md](docs/ideas-and-deferred.md) | Design boundaries, rationale for removed modules, and deferred ideas (简体中文) |
 | [SKILL.md](skills/vocaloid6-agent-bridge/SKILL.md) | Agent CLI quick guide & [workflow reference](skills/vocaloid6-agent-bridge/references/workflows.md) |
 | [vpr-6.5.1-schema.md](docs/vpr-6.5.1-schema.md) | Verified VPR 6.5.1 archive format, track types, phoneme gate & parameters |
